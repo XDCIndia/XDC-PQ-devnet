@@ -1,0 +1,3385 @@
+# base: 0648a96a22affcc0b4dd2201614a118b084fe7bf XDPoSChain codebase snapshot (with puppeth wizard genesis fix)
+# apply: check out the base commit above, then: git apply oldxdc-pq.patch
+diff --git a/cmd/XDC/chaincmd.go b/cmd/XDC/chaincmd.go
+index 0566f0f..4f7680b 100644
+--- a/cmd/XDC/chaincmd.go
++++ b/cmd/XDC/chaincmd.go
+@@ -172,6 +172,9 @@ func initGenesis(ctx *cli.Context) error {
+ 	if genesis.Config.ChainId != nil {
+ 		common.CopyConstants(genesis.Config.ChainId.Uint64())
+ 	}
++	if err := genesis.Config.ApplyXDCForks(); err != nil {
++		utils.Fatalf("unsupported genesis: %v", err)
++	}
+ 
+ 	// Open an initialise both full and light databases
+ 	stack, _ := makeConfigNode(ctx)
+diff --git a/cmd/XDC/main.go b/cmd/XDC/main.go
+index 30b3a09..38a2997 100644
+--- a/cmd/XDC/main.go
++++ b/cmd/XDC/main.go
+@@ -104,6 +104,8 @@ var (
+ 		utils.MaxPeersFlag,
+ 		utils.MaxPendingPeersFlag,
+ 		utils.MinerEtherbaseFlag,
++		utils.PQKeyFileFlag,
++		utils.PQPasswordFileFlag,
+ 		utils.MinerGasPriceFlag,
+ 		utils.MinerThreadsFlag,
+ 		utils.MiningEnabledFlag,
+@@ -191,6 +193,7 @@ func init() {
+ 		dumpCommand,
+ 		// See accountcmd.go:
+ 		accountCommand,
++		pqkeyCommand,
+ 		walletCommand,
+ 		// See consolecmd.go:
+ 		consoleCommand,
+diff --git a/cmd/XDC/pqkeycmd.go b/cmd/XDC/pqkeycmd.go
+new file mode 100644
+index 0000000..f0f8a4e
+--- /dev/null
++++ b/cmd/XDC/pqkeycmd.go
+@@ -0,0 +1,148 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of XDPoSChain.
++//
++// XDPoSChain is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"os"
++
++	"github.com/XinFinOrg/XDPoSChain/accounts/keystore"
++	"github.com/XinFinOrg/XDPoSChain/cmd/utils"
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
++	"github.com/XinFinOrg/XDPoSChain/contracts/pqregistry"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"github.com/urfave/cli/v2"
++)
++
++var (
++	pqAddressFlag = &cli.StringFlag{
++		Name:     "address",
++		Usage:    "Masternode (candidate) address the key belongs to",
++		Required: true,
++	}
++	pqOutFlag = &cli.StringFlag{
++		Name:     "out",
++		Usage:    "Path to write the encrypted key file to",
++		Required: true,
++	}
++	pqLightKDFFlag = &cli.BoolFlag{
++		Name:  "lightkdf",
++		Usage: "Use weak scrypt parameters (tests and devnets only)",
++	}
++
++	pqkeyCommand = &cli.Command{
++		Name:  "pqkey",
++		Usage: "Manage post-quantum (ML-DSA-44) masternode consensus keys",
++		Description: `
++A masternode signs post-quantum votes and timeouts with an ML-DSA-44 key once
++XDPoS.PQConsensusBlock is reached. The key is registered, with a proof of
++possession, in the PQ key registry system contract at ` + params.PQKeyRegistryAddress.Hex() + `,
++and loaded by the node with --pq.keyfile / --pq.password.`,
++		Subcommands: []*cli.Command{
++			{
++				Name:      "new",
++				Usage:     "Create a new ML-DSA-44 key for a masternode",
++				Action:    pqkeyNew,
++				Flags:     []cli.Flag{pqAddressFlag, pqOutFlag, utils.PasswordFileFlag, pqLightKDFFlag},
++				ArgsUsage: " ",
++			},
++			{
++				Name:      "inspect",
++				Usage:     "Print the address and public key of a key file",
++				Action:    pqkeyInspect,
++				ArgsUsage: "<keyfile>",
++			},
++			{
++				Name:  "register-calldata",
++				Usage: "Print the transaction data that registers the key in the PQ key registry",
++				Description: `
++Decrypts the key, makes the proof of possession and prints the calldata of
++register(candidate, publicKey, pop). Send it from the candidate or its owner
++to the registry address, with enough gas (about 3M).`,
++				Action:    pqkeyRegisterCalldata,
++				Flags:     []cli.Flag{utils.PasswordFileFlag},
++				ArgsUsage: "<keyfile>",
++			},
++		},
++	}
++)
++
++func pqkeyNew(ctx *cli.Context) error {
++	addrHex := ctx.String(pqAddressFlag.Name)
++	if !common.IsHexAddress(addrHex) {
++		return fmt.Errorf("invalid --address %q", addrHex)
++	}
++	addr := common.HexToAddress(addrHex)
++	out := ctx.String(pqOutFlag.Name)
++	if _, err := os.Stat(out); err == nil {
++		return fmt.Errorf("%s already exists; refusing to overwrite a key", out)
++	}
++	scryptN, scryptP := keystore.StandardScryptN, keystore.StandardScryptP
++	if ctx.Bool(pqLightKDFFlag.Name) {
++		scryptN, scryptP = keystore.LightScryptN, keystore.LightScryptP
++	}
++	password := getPassPhrase("The PQ key is locked with a password.", true, 0, utils.MakePasswordList(ctx))
++
++	key, err := pqsig.GenerateKey()
++	if err != nil {
++		return err
++	}
++	data, err := pqsig.EncryptKey(key, addr, password, scryptN, scryptP)
++	if err != nil {
++		return err
++	}
++	if err := os.WriteFile(out, data, 0o600); err != nil {
++		return err
++	}
++	fmt.Printf("Masternode address: %s\n", addr.Hex())
++	fmt.Printf("Key file:           %s\n", out)
++	fmt.Printf("Public key:         %d bytes, %s...\n", len(key.PublicKey()), hexutil.Encode(key.PublicKey()[:16]))
++	fmt.Printf("\nNext: register it with 'XDC pqkey register-calldata %s' before the PQ fork.\n", out)
++	return nil
++}
++
++func pqkeyInspect(ctx *cli.Context) error {
++	if ctx.NArg() != 1 {
++		return errors.New("usage: XDC pqkey inspect <keyfile>")
++	}
++	data, err := os.ReadFile(ctx.Args().First())
++	if err != nil {
++		return err
++	}
++	addr, pub, err := pqsig.InspectKeyFile(data)
++	if err != nil {
++		return err
++	}
++	fmt.Printf("Address:    %s\nScheme:     ML-DSA-44\nPublic key: %s\n", addr.Hex(), hexutil.Encode(pub))
++	return nil
++}
++
++func pqkeyRegisterCalldata(ctx *cli.Context) error {
++	if ctx.NArg() != 1 {
++		return errors.New("usage: XDC pqkey register-calldata <keyfile>")
++	}
++	data, err := os.ReadFile(ctx.Args().First())
++	if err != nil {
++		return err
++	}
++	password := getPassPhrase("Password of the PQ key:", false, 0, utils.MakePasswordList(ctx))
++	key, addr, err := pqsig.DecryptKey(data, password)
++	if err != nil {
++		return err
++	}
++	pop, err := key.MakePoP(addr)
++	if err != nil {
++		return err
++	}
++	fmt.Printf("to:   %s\ndata: %s\n", params.PQKeyRegistryAddress.Hex(), hexutil.Encode(pqregistry.PackRegister(addr, key.PublicKey(), pop)))
++	return nil
++}
+diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
+index 0438535..c309916 100644
+--- a/cmd/utils/flags.go
++++ b/cmd/utils/flags.go
+@@ -344,6 +344,16 @@ var (
+ 		Value:    "0x000000000000000000000000000000000000abcd",
+ 		Category: flags.MinerCategory,
+ 	}
++	PQKeyFileFlag = &cli.StringFlag{
++		Name:     "pq.keyfile",
++		Usage:    "ML-DSA-44 key file (from `XDC pqkey new`) used to sign post-quantum votes and timeouts once XDPoS.PQConsensusBlock is reached",
++		Category: flags.MinerCategory,
++	}
++	PQPasswordFileFlag = &cli.StringFlag{
++		Name:     "pq.password",
++		Usage:    "File holding the password of --pq.keyfile",
++		Category: flags.MinerCategory,
++	}
+ 	MinerExtraDataFlag = &cli.StringFlag{
+ 		Name:     "miner-extradata",
+ 		Aliases:  []string{"extradata"},
+@@ -1365,6 +1375,8 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
+ 
+ 	ks := stack.AccountManager().Backends(keystore.KeyStoreType)[0].(*keystore.KeyStore)
+ 	setEtherbase(ctx, ks, cfg)
++	cfg.PQKeyFile = ctx.String(PQKeyFileFlag.Name)
++	cfg.PQPasswordFile = ctx.String(PQPasswordFileFlag.Name)
+ 	setGPO(ctx, &cfg.GPO)
+ 	setTxPool(ctx, &cfg.TxPool)
+ 	setEthash(ctx, cfg)
+diff --git a/consensus/XDPoS/XDPoS.go b/consensus/XDPoS/XDPoS.go
+index 4d98085..e0d973e 100644
+--- a/consensus/XDPoS/XDPoS.go
++++ b/consensus/XDPoS/XDPoS.go
+@@ -30,6 +30,7 @@ import (
+ 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
+ 	"github.com/XinFinOrg/XDPoSChain/core/state"
+ 	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
+ 	"github.com/XinFinOrg/XDPoSChain/ethdb"
+ 	"github.com/XinFinOrg/XDPoSChain/event"
+ 	"github.com/XinFinOrg/XDPoSChain/log"
+@@ -281,6 +282,11 @@ func (x *XDPoS) Prepare(chain consensus.ChainReader, header *types.Header) error
+ // Finalize implements consensus.Engine, ensuring no uncles are set, nor block
+ // rewards given, and returns the final block.
+ func (x *XDPoS) Finalize(chain consensus.ChainReader, header *types.Header, state *state.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt) (*types.Block, error) {
++	// The post-quantum key registry is deployed two epochs before
++	// PQConsensusBlock, which may still be in the V1 era: do it here, for
++	// both engines, before the engine-specific finalization.
++	x.EngineV2.MaybeInjectPQRegistry(header, state)
++
+ 	switch x.config.BlockConsensusVersion(header.Number) {
+ 	case params.ConsensusEngineVersion2:
+ 		return x.EngineV2.Finalize(chain, header, state, parentState, txs, uncles, receipts)
+@@ -333,6 +339,12 @@ func (x *XDPoS) Authorize(signer common.Address, signFn clique.SignerFn) {
+ 	x.EngineV2.Authorize(signer, signFn)
+ }
+ 
++// AuthorizePQ hands the post-quantum signing key to the V2 engine (V1 has no
++// post-quantum mode).
++func (x *XDPoS) AuthorizePQ(key *pqsig.PrivateKey) {
++	x.EngineV2.AuthorizePQ(key)
++}
++
+ func (x *XDPoS) GetPeriod() uint64 {
+ 	return x.config.Period
+ }
+diff --git a/consensus/XDPoS/engines/engine_v2/engine.go b/consensus/XDPoS/engines/engine_v2/engine.go
+index 1278e36..1cf3eb2 100644
+--- a/consensus/XDPoS/engines/engine_v2/engine.go
++++ b/consensus/XDPoS/engines/engine_v2/engine.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+ 	"github.com/XinFinOrg/XDPoSChain/core/state"
+ 	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
+ 	"github.com/XinFinOrg/XDPoSChain/ethdb"
+ 	"github.com/XinFinOrg/XDPoSChain/log"
+ 	"github.com/XinFinOrg/XDPoSChain/params"
+@@ -38,6 +39,7 @@ type XDPoS_v2 struct {
+ 	whosTurn     common.Address      // Record waiting for who to mine
+ 
+ 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
++	pqPubKeys *lru.Cache[common.Hash, map[common.Address]*pqsig.PublicKey] // parsed PQ keys per gap snapshot hash
+ 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
+ 	epochSwitches   *lru.Cache[common.Hash, *types.EpochSwitchInfo] // infos of epoch: master nodes, epoch switch block info, parent of that info
+ 	verifiedHeaders *lru.Cache[common.Hash, struct{}]
+@@ -48,6 +50,7 @@ type XDPoS_v2 struct {
+ 
+ 	signer   common.Address  // Ethereum address of the signing key
+ 	signFn   clique.SignerFn // Signer function to authorize hashes with
++	pqKey    *pqsig.PrivateKey // ML-DSA key for post-quantum votes/timeouts (protected by signLock)
+ 	lock     sync.RWMutex    // Protects the signer fields
+ 	signLock sync.RWMutex    // Protects the signer fields
+ 
+@@ -100,6 +103,7 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh chan i
+ 		verifiedHeaders: lru.NewCache[common.Hash, struct{}](utils.InMemorySnapshots),
+ 		snapshots:       lru.NewCache[common.Hash, *SnapshotV2](utils.InMemorySnapshots),
+ 		epochSwitches:   lru.NewCache[common.Hash, *types.EpochSwitchInfo](int(utils.InMemoryEpochs)),
++		pqPubKeys:       lru.NewCache[common.Hash, map[common.Address]*pqsig.PublicKey](utils.InMemorySnapshots),
+ 		timeoutWorker:   timeoutTimer,
+ 		BroadcastCh:     make(chan interface{}),
+ 		minePeriodCh:    minePeriodCh,
+@@ -546,6 +550,22 @@ func (x *XDPoS_v2) UpdateMasternodes(chain consensus.ChainReader, header *types.
+ 	log.Info("[UpdateMasternodes] take snapshot", "number", number, "hash", header.Hash())
+ 	x.lock.RUnlock()
+ 
++	// Post-quantum keys come from the registry in the gap block's state.
++	if sr, ok := chain.(interface {
++		StateAt(common.Hash) (*state.StateDB, error)
++	}); ok {
++		statedb, err := sr.StateAt(header.Root)
++		if err != nil {
++			if x.isPQGap(number) {
++				return fmt.Errorf("[UpdateMasternodes] gap block state needed for PQ keys: %w", err)
++			}
++		} else {
++			snap.PQKeys = ReadPQKeys(statedb, masterNodes)
++		}
++	} else if x.isPQGap(number) {
++		return errors.New("[UpdateMasternodes] chain reader cannot open state to read PQ keys")
++	}
++
+ 	err := storeSnapshot(snap, x.db)
+ 	if err != nil {
+ 		log.Error("[UpdateMasternodes] Error while store snapshot", "hash", header.Hash(), "currentRound", x.currentRound, "error", err)
+@@ -663,10 +683,7 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
+ 		log.Error("[VerifyVoteMessage] fail to get snapshot for a vote message", "blockNum", vote.ProposedBlockInfo.Number, "blockHash", vote.ProposedBlockInfo.Hash, "voteHash", vote.Hash(), "error", err.Error())
+ 		return false, err
+ 	}
+-	verified, signer, err := x.verifyMsgSignature(types.VoteSigHash(&types.VoteForSign{
+-		ProposedBlockInfo: vote.ProposedBlockInfo,
+-		GapNumber:         vote.GapNumber,
+-	}), vote.Signature, snapshot.NextEpochCandidates)
++	verified, signer, err := x.verifyVoteSignature(chain, vote, snapshot.NextEpochCandidates)
+ 	if err != nil {
+ 		for i, mn := range snapshot.NextEpochCandidates {
+ 			log.Debug("[VerifyVoteMessage] Master node list item", "index", i, "Master node", mn.Hex())
+@@ -713,10 +730,7 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg
+ 		return false, errors.New("empty master node lists from snapshot")
+ 	}
+ 
+-	verified, signer, err := x.verifyMsgSignature(types.TimeoutSigHash(&types.TimeoutForSign{
+-		Round:     timeoutMsg.Round,
+-		GapNumber: timeoutMsg.GapNumber,
+-	}), timeoutMsg.Signature, snap.NextEpochCandidates)
++	verified, signer, err := x.verifyTimeoutSignature(chain, timeoutMsg, snap.NextEpochCandidates)
+ 
+ 	if err != nil {
+ 		log.Warn("[VerifyTimeoutMessage] cannot verify timeout signature", "err", err)
+@@ -846,6 +860,13 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
+ 		GapNumber:         quorumCert.GapNumber,
+ 	})
+ 
++	if x.isPQGap(quorumCert.GapNumber) {
++		return x.verifyPQQC(blockChainReader, quorumCert, epochInfo, signedVoteObj)
++	}
++	if quorumCert.Signers != nil {
++		return errPQFieldInECDSAMsg
++	}
++
+ 	signatures, duplicates, err := RecoverUniqueSigners(signedVoteObj, quorumCert.Signatures)
+ 	if err != nil {
+ 		log.Error("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
+@@ -1097,6 +1118,15 @@ func (x *XDPoS_v2) calcMasternodes(chain consensus.ChainReader, blockNum *big.In
+ 		return nil, nil, err
+ 	}
+ 	candidates := snap.NextEpochCandidates
++	if x.isPQGap(snap.Number) {
++		// Post-quantum epoch: a candidate without a registered, PoP-checked
++		// ML-DSA key cannot sign votes, so it cannot be a masternode.
++		eligible := filterPQEligible(candidates, snap.PQKeys)
++		if len(eligible) < len(candidates) {
++			log.Warn("[calcMasternodes] dropping candidates without a PQ key", "gap", snap.Number, "candidates", len(candidates), "eligible", len(eligible))
++		}
++		candidates = eligible
++	}
+ 
+ 	if blockNum.Uint64() == x.config.V2.SwitchBlock.Uint64()+1 {
+ 		log.Info("[calcMasternodes] examing first v2 block")
+diff --git a/consensus/XDPoS/engines/engine_v2/pq.go b/consensus/XDPoS/engines/engine_v2/pq.go
+new file mode 100644
+index 0000000..df78c83
+--- /dev/null
++++ b/consensus/XDPoS/engines/engine_v2/pq.go
+@@ -0,0 +1,360 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package engine_v2
++
++// Post-quantum (ML-DSA-44) consensus signatures.
++//
++// Activation: every vote, timeout, QC and TC whose GapNumber is at or past
++// XDPoS.PQConsensusBlock (a gap block) is post-quantum; everything before stays
++// ECDSA. The masternode snapshot taken at a PQ gap block carries the ML-DSA
++// public keys read from the PQ key registry, and the epoch it feeds only
++// admits masternodes that have one.
++//
++// ML-DSA has no public key recovery, so a PQ vote or timeout names its signer
++// (PQSigner), and a PQ certificate carries a signer bitmap over the epoch's
++// masternode list. Deduplication is by signer index, never by signature bytes.
++
++import (
++	"errors"
++	"fmt"
++	"math/big"
++	"runtime"
++	"sort"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
++	"github.com/XinFinOrg/XDPoSChain/consensus"
++	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
++	"github.com/XinFinOrg/XDPoSChain/contracts/pqregistry"
++	"github.com/XinFinOrg/XDPoSChain/core/state"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/core/vm"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/XinFinOrg/XDPoSChain/log"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"golang.org/x/sync/errgroup"
++)
++
++var (
++	errNoPQKey           = errors.New("post-quantum consensus is active but no PQ key is loaded (start the node with --pq.keyfile)")
++	errPQSignerMissing   = errors.New("post-quantum message without a signer")
++	errPQSignerNoKey     = errors.New("signer has no registered post-quantum key in the gap snapshot")
++	errPQBadSignature    = errors.New("invalid post-quantum signature")
++	errPQFieldInECDSAMsg = errors.New("post-quantum field set on a pre-fork (ECDSA) message")
++	errPQCertShape       = errors.New("post-quantum certificate: signer bitmap does not match the signatures")
++)
++
++// pqSigned is one signer's signature, as collected from a vote or timeout pool.
++type pqSigned struct {
++	signer common.Address
++	sig    types.Signature
++}
++
++// AuthorizePQ loads the ML-DSA key this node signs PQ votes and timeouts with.
++// The masternode address stays the one given to Authorize.
++func (x *XDPoS_v2) AuthorizePQ(key *pqsig.PrivateKey) {
++	x.signLock.Lock()
++	defer x.signLock.Unlock()
++	x.pqKey = key
++}
++
++func (x *XDPoS_v2) isPQGap(gapNumber uint64) bool {
++	return x.config.IsPQGap(gapNumber)
++}
++
++func pqContext(chain consensus.ChainReader, kind string) []byte {
++	var chainID *big.Int
++	if chain != nil {
++		if cfg := chain.Config(); cfg != nil {
++			chainID = cfg.ChainId
++		}
++	}
++	return pqsig.ConsensusContext(kind, chainID)
++}
++
++// signPQ signs hash for a consensus message of the given kind and returns the
++// signer address the message must carry.
++func (x *XDPoS_v2) signPQ(chain consensus.ChainReader, hash common.Hash, kind string) (types.Signature, common.Address, error) {
++	x.signLock.RLock()
++	key, signer := x.pqKey, x.signer
++	x.signLock.RUnlock()
++	if key == nil {
++		return nil, common.Address{}, errNoPQKey
++	}
++	sig, err := key.Sign(hash.Bytes(), pqContext(chain, kind))
++	if err != nil {
++		return nil, common.Address{}, err
++	}
++	return sig, signer, nil
++}
++
++// pqKeysAt returns the parsed PQ public keys of the snapshot at gapNumber.
++// Parsing costs about three verifications, so the result is cached per
++// snapshot.
++func (x *XDPoS_v2) pqKeysAt(chain consensus.ChainReader, gapNumber uint64) (map[common.Address]*pqsig.PublicKey, error) {
++	snap, err := x.getSnapshot(chain, gapNumber, true)
++	if err != nil {
++		return nil, fmt.Errorf("loading gap snapshot %d for PQ keys: %w", gapNumber, err)
++	}
++	if keys, ok := x.pqPubKeys.Get(snap.Hash); ok {
++		return keys, nil
++	}
++	keys := make(map[common.Address]*pqsig.PublicKey, len(snap.PQKeys))
++	for addr, raw := range snap.PQKeys {
++		pk, err := pqsig.ParsePublicKey(raw)
++		if err != nil {
++			// The snapshot only stores keys that passed the PoP check, so
++			// this is a corrupted snapshot, not a peer fault.
++			return nil, fmt.Errorf("snapshot %d holds a malformed PQ key for %s: %w", snap.Number, addr.Hex(), err)
++		}
++		keys[addr] = pk
++	}
++	x.pqPubKeys.Add(snap.Hash, keys)
++	return keys, nil
++}
++
++// verifyPQMessage verifies a PQ vote or timeout signature. Like
++// verifyMsgSignature it returns (false, nil) for a signer outside candidates.
++func (x *XDPoS_v2) verifyPQMessage(chain consensus.ChainReader, hash common.Hash, kind string, gapNumber uint64, signer common.Address, sig types.Signature, candidates []common.Address) (bool, error) {
++	if signer == (common.Address{}) {
++		return false, errPQSignerMissing
++	}
++	if len(candidates) == 0 {
++		return false, errors.New("empty masternode list detected when verifying message signatures")
++	}
++	member := false
++	for _, c := range candidates {
++		if c == signer {
++			member = true
++			break
++		}
++	}
++	if !member {
++		log.Warn("[verifyPQMessage] signer is not part of masternode list", "signer", signer, "kind", kind)
++		return false, nil
++	}
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		return false, err
++	}
++	pk := keys[signer]
++	if pk == nil {
++		return false, errPQSignerNoKey
++	}
++	if !pk.Verify(hash.Bytes(), pqContext(chain, kind), sig) {
++		return false, errPQBadSignature
++	}
++	return true, nil
++}
++
++// buildPQCert turns pooled, already-attributed signatures into a certificate:
++// it keeps one valid signature per masternode, in masternode index order, and
++// returns the signer bitmap with them. Invalid or foreign entries are dropped,
++// so one byzantine sender cannot stall certificate generation.
++func (x *XDPoS_v2) buildPQCert(chain consensus.ChainReader, hash common.Hash, kind string, gapNumber uint64, items []pqSigned, masternodes []common.Address) ([]byte, []types.Signature) {
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		log.Warn("[buildPQCert] cannot load PQ keys", "gap", gapNumber, "err", err)
++		return nil, nil
++	}
++	index := make(map[common.Address]int, len(masternodes))
++	for i, mn := range masternodes {
++		index[mn] = i
++	}
++	ctx := pqContext(chain, kind)
++	chosen := make(map[int]types.Signature, len(items))
++	for _, it := range items {
++		i, ok := index[it.signer]
++		if !ok {
++			continue
++		}
++		if _, dup := chosen[i]; dup {
++			continue
++		}
++		pk := keys[it.signer]
++		if pk == nil || !pk.Verify(hash.Bytes(), ctx, it.sig) {
++			log.Warn("[buildPQCert] dropping invalid pooled signature", "signer", it.signer, "kind", kind)
++			continue
++		}
++		chosen[i] = it.sig
++	}
++	indices := make([]int, 0, len(chosen))
++	for i := range chosen {
++		indices = append(indices, i)
++	}
++	sort.Ints(indices)
++	sigs := make([]types.Signature, len(indices))
++	for j, i := range indices {
++		sigs[j] = chosen[i]
++	}
++	return types.NewSignerBitmap(len(masternodes), indices), sigs
++}
++
++// verifyPQCert checks a PQ QC or TC: a canonical signer bitmap over
++// masternodes, one signature per set bit, at least threshold signers (checked
++// before any signature work), and every signature valid under the signer's
++// registered key. Because signers are bitmap positions, one key can never be
++// counted twice.
++func (x *XDPoS_v2) verifyPQCert(chain consensus.ChainReader, hash common.Hash, kind string, gapNumber uint64, bitmap []byte, sigs []types.Signature, masternodes []common.Address, masternodesLen int, certThreshold float64, belowThreshold error) error {
++	indices, err := types.SignerIndices(bitmap, len(masternodes))
++	if err != nil {
++		return fmt.Errorf("%w: %v", errPQCertShape, err)
++	}
++	if len(indices) != len(sigs) {
++		return fmt.Errorf("%w: %d signers, %d signatures", errPQCertShape, len(indices), len(sigs))
++	}
++	if float64(len(indices)) < float64(masternodesLen)*certThreshold {
++		return belowThreshold
++	}
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		return err
++	}
++	ctx := pqContext(chain, kind)
++	var eg errgroup.Group
++	eg.SetLimit(runtime.NumCPU())
++	for j, i := range indices {
++		signer, sig := masternodes[i], sigs[j]
++		eg.Go(func() error {
++			pk := keys[signer]
++			if pk == nil {
++				return fmt.Errorf("%w: %s", errPQSignerNoKey, signer.Hex())
++			}
++			if !pk.Verify(hash.Bytes(), ctx, sig) {
++				return fmt.Errorf("%w from %s", errPQBadSignature, signer.Hex())
++			}
++			return nil
++		})
++	}
++	return eg.Wait()
++}
++
++// ReadPQKeys reads the registered ML-DSA keys of candidates from the PQ key
++// registry in statedb and keeps those whose proof of possession verifies. It
++// returns nil when the registry is not deployed or holds no valid key, so a
++// pre-fork snapshot is unchanged.
++func ReadPQKeys(statedb *state.StateDB, candidates []common.Address) map[common.Address]hexutil.Bytes {
++	if statedb.GetCodeSize(params.PQKeyRegistryAddress) == 0 {
++		return nil
++	}
++	var out map[common.Address]hexutil.Bytes
++	for _, c := range candidates {
++		pk := statedb.GetMappingBytes(params.PQKeyRegistryAddress, pqregistry.SlotPQKey, c)
++		if len(pk) == 0 {
++			continue
++		}
++		pop := statedb.GetMappingBytes(params.PQKeyRegistryAddress, pqregistry.SlotPQPoP, c)
++		if err := pqsig.VerifyPoP(c, pk, pop); err != nil {
++			log.Warn("[ReadPQKeys] ignoring PQ key with a bad proof of possession", "candidate", c, "err", err)
++			continue
++		}
++		if out == nil {
++			out = make(map[common.Address]hexutil.Bytes)
++		}
++		out[c] = pk
++	}
++	return out
++}
++
++// filterPQEligible keeps the candidates that have a PQ key, in order.
++func filterPQEligible(candidates []common.Address, keys map[common.Address]hexutil.Bytes) []common.Address {
++	out := make([]common.Address, 0, len(candidates))
++	for _, c := range candidates {
++		if _, ok := keys[c]; ok {
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++// MaybeInjectPQRegistry places the registry code at the registry block,
++// unless the address already has code (e.g. from genesis alloc). XDPoS.Finalize
++// calls it for every block, V1 or V2: the registry block lies two epochs before
++// PQConsensusBlock and can predate the V2 switch, where the V2 engine's own
++// Finalize never runs.
++func (x *XDPoS_v2) MaybeInjectPQRegistry(header *types.Header, statedb vm.StateDB) {
++	n, ok := x.config.PQRegistryBlock()
++	if !ok || header.Number.Uint64() != n {
++		return
++	}
++	if statedb.GetCodeSize(params.PQKeyRegistryAddress) != 0 {
++		return
++	}
++	statedb.SetCode(params.PQKeyRegistryAddress, pqregistry.RuntimeCode)
++	log.Info("[PQ] post-quantum key registry deployed", "number", n, "address", params.PQKeyRegistryAddress, "pqConsensusBlock", x.config.PQConsensusBlock)
++}
++
++// verifyVoteSignature verifies a vote under the scheme its GapNumber selects
++// and returns the signer, recovered (ECDSA) or named (PQ).
++func (x *XDPoS_v2) verifyVoteSignature(chain consensus.ChainReader, vote *types.Vote, candidates []common.Address) (bool, common.Address, error) {
++	hash := types.VoteSigHash(&types.VoteForSign{
++		ProposedBlockInfo: vote.ProposedBlockInfo,
++		GapNumber:         vote.GapNumber,
++	})
++	if x.isPQGap(vote.GapNumber) {
++		ok, err := x.verifyPQMessage(chain, hash, pqsig.KindVote, vote.GapNumber, vote.PQSigner, vote.Signature, candidates)
++		return ok, vote.PQSigner, err
++	}
++	if vote.PQSigner != (common.Address{}) {
++		return false, common.Address{}, errPQFieldInECDSAMsg
++	}
++	return x.verifyMsgSignature(hash, vote.Signature, candidates)
++}
++
++// verifyTimeoutSignature is verifyVoteSignature for timeouts.
++func (x *XDPoS_v2) verifyTimeoutSignature(chain consensus.ChainReader, t *types.Timeout, candidates []common.Address) (bool, common.Address, error) {
++	hash := types.TimeoutSigHash(&types.TimeoutForSign{
++		Round:     t.Round,
++		GapNumber: t.GapNumber,
++	})
++	if x.isPQGap(t.GapNumber) {
++		ok, err := x.verifyPQMessage(chain, hash, pqsig.KindTimeout, t.GapNumber, t.PQSigner, t.Signature, candidates)
++		return ok, t.PQSigner, err
++	}
++	if t.PQSigner != (common.Address{}) {
++		return false, common.Address{}, errPQFieldInECDSAMsg
++	}
++	return x.verifyMsgSignature(hash, t.Signature, candidates)
++}
++
++// verifyPQQC is the post-quantum half of verifyQC. The gap number is checked
++// first: it is what selected the PQ scheme, so it must be the gap of the epoch
++// the QC's block belongs to. That same check, at the end of the ECDSA path,
++// stops a post-fork QC from being presented with a pre-fork gap number to get
++// verified as ECDSA (a downgrade).
++func (x *XDPoS_v2) verifyPQQC(chain consensus.ChainReader, qc *types.QuorumCert, epochInfo *types.EpochSwitchInfo, hash common.Hash) error {
++	gapNumber, _ := x.config.GapBlockNumber(epochInfo.EpochSwitchBlockInfo.Number.Uint64())
++	if gapNumber != qc.GapNumber {
++		return fmt.Errorf("gap number mismatch QC Gap %d, shouldBe %d", qc.GapNumber, gapNumber)
++	}
++	certThreshold := x.config.V2.Config(uint64(qc.ProposedBlockInfo.Round)).CertThreshold
++	return x.verifyPQCert(chain, hash, pqsig.KindVote, qc.GapNumber, qc.Signers, qc.Signatures, epochInfo.Masternodes, epochInfo.MasternodesLen, certThreshold, utils.ErrInvalidQCSignatures)
++}
++
++var errPQDowngrade = errors.New("pre-fork (ECDSA) timeout certificate for a post-quantum epoch")
++
++// checkTCDowngrade rejects an ECDSA TC whose round falls in a post-quantum
++// epoch. verifyTC selects the scheme from the TC's own GapNumber and, unlike
++// verifyQC, never ties that number to the round's epoch, so without this an
++// attacker able to forge ECDSA could present a post-fork TC under an old gap
++// number and have it checked as ECDSA.
++func (x *XDPoS_v2) checkTCDowngrade(chain consensus.ChainReader, tc *types.TimeoutCert) error {
++	if x.config.PQConsensusBlock == nil || x.isPQGap(tc.GapNumber) {
++		return nil
++	}
++	epochInfo, err := x.getTCEpochInfo(chain, tc.Round)
++	if err != nil {
++		return err
++	}
++	expected, _ := x.config.GapBlockNumber(epochInfo.EpochSwitchBlockInfo.Number.Uint64())
++	if x.isPQGap(expected) {
++		return errPQDowngrade
++	}
++	return nil
++}
+diff --git a/consensus/XDPoS/engines/engine_v2/pq_test.go b/consensus/XDPoS/engines/engine_v2/pq_test.go
+new file mode 100644
+index 0000000..90108c4
+--- /dev/null
++++ b/consensus/XDPoS/engines/engine_v2/pq_test.go
+@@ -0,0 +1,372 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package engine_v2
++
++import (
++	"errors"
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
++	"github.com/XinFinOrg/XDPoSChain/common/lru"
++	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
++	"github.com/XinFinOrg/XDPoSChain/contracts/pqregistry"
++	"github.com/XinFinOrg/XDPoSChain/core/state"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++	"github.com/stretchr/testify/require"
++)
++
++const (
++	pqTestEpoch = 900
++	pqTestGap   = 450
++	pqFork      = 1350 // a gap block: 1350 % 900 == 450
++	preForkGap  = 450
++)
++
++// pqChain is a MockChainReader with a chain id, which goes into the PQ
++// signing context.
++type pqChain struct {
++	*MockChainReader
++	cfg *params.ChainConfig
++}
++
++func (c *pqChain) Config() *params.ChainConfig { return c.cfg }
++
++type pqFixture struct {
++	engine      *XDPoS_v2
++	chain       *pqChain
++	masternodes []common.Address
++	keys        []*pqsig.PrivateKey
++}
++
++// newPQFixture builds an engine with PQConsensusBlock = 1350 and a gap
++// snapshot at 1350 listing n masternodes, the first withKeys of which have a
++// registered PQ key.
++func newPQFixture(t *testing.T, n, withKeys int) *pqFixture {
++	t.Helper()
++	chain := &pqChain{MockChainReader: NewMockChainReader(), cfg: &params.ChainConfig{ChainID: big.NewInt(20116)}}
++	f := &pqFixture{chain: chain}
++	snapKeys := map[common.Address]hexutil.Bytes{}
++	for i := 0; i < n; i++ {
++		ek, _ := crypto.GenerateKey()
++		addr := crypto.PubkeyToAddress(ek.PublicKey)
++		k, err := pqsig.GenerateKey()
++		require.NoError(t, err)
++		f.masternodes = append(f.masternodes, addr)
++		f.keys = append(f.keys, k)
++		if i < withKeys {
++			snapKeys[addr] = k.PublicKey()
++		}
++	}
++	for _, num := range []uint64{preForkGap, pqFork} {
++		h := &types.Header{Number: new(big.Int).SetUint64(num)}
++		chain.AddHeader(h)
++		snap := NewSnapshot(num, h.Hash(), f.masternodes)
++		if num == pqFork {
++			snap.PQKeys = snapKeys
++		}
++		f.engineSnapshots(t).Add(h.Hash(), snap)
++	}
++	return f
++}
++
++func (f *pqFixture) engineSnapshots(t *testing.T) *lru.Cache[common.Hash, *SnapshotV2] {
++	if f.engine == nil {
++		f.engine = &XDPoS_v2{
++			config:    &params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap, PQConsensusBlock: big.NewInt(pqFork)},
++			snapshots: lru.NewCache[common.Hash, *SnapshotV2](utils.InMemorySnapshots),
++			pqPubKeys: lru.NewCache[common.Hash, map[common.Address]*pqsig.PublicKey](utils.InMemorySnapshots),
++		}
++	}
++	return f.engine.snapshots
++}
++
++// as makes the engine sign as masternode i.
++func (f *pqFixture) as(i int) *XDPoS_v2 {
++	f.engine.signer = f.masternodes[i]
++	f.engine.AuthorizePQ(f.keys[i])
++	return f.engine
++}
++
++func sampleVote(gap uint64) *types.Vote {
++	return &types.Vote{
++		ProposedBlockInfo: &types.BlockInfo{Hash: common.HexToHash("0xb10c"), Round: 42, Number: big.NewInt(1400)},
++		GapNumber:         gap,
++	}
++}
++
++func voteHash(v *types.Vote) common.Hash {
++	return types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: v.ProposedBlockInfo, GapNumber: v.GapNumber})
++}
++
++func signVote(t *testing.T, f *pqFixture, i int, v *types.Vote) {
++	t.Helper()
++	sig, signer, err := f.as(i).signPQ(f.chain, voteHash(v), pqsig.KindVote)
++	require.NoError(t, err)
++	v.Signature, v.PQSigner = sig, signer
++}
++
++func TestPQForkSelection(t *testing.T) {
++	cfg := &params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap, PQConsensusBlock: big.NewInt(pqFork)}
++	require.False(t, cfg.IsPQGap(0))
++	require.False(t, cfg.IsPQGap(preForkGap))
++	require.False(t, cfg.IsPQGap(pqFork-1))
++	require.True(t, cfg.IsPQGap(pqFork))
++	require.True(t, cfg.IsPQGap(pqFork+pqTestEpoch))
++	require.False(t, (&params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap}).IsPQGap(1<<40), "disabled when unset")
++}
++
++func TestPQVoteSignVerify(t *testing.T) {
++	f := newPQFixture(t, 5, 5)
++	v := sampleVote(pqFork)
++	signVote(t, f, 2, v)
++	require.Equal(t, f.masternodes[2], v.PQSigner)
++	require.Len(t, v.Signature, pqsig.SignatureSize)
++
++	ok, signer, err := f.engine.verifyVoteSignature(f.chain, v, f.masternodes)
++	require.NoError(t, err)
++	require.True(t, ok)
++	require.Equal(t, f.masternodes[2], signer)
++
++	// Claiming to be another masternode fails: the signature is checked
++	// against the claimed signer's key.
++	forged := v.DeepCopy().(*types.Vote)
++	forged.PQSigner = f.masternodes[3]
++	ok, _, err = f.engine.verifyVoteSignature(f.chain, forged, f.masternodes)
++	require.False(t, ok)
++	require.ErrorIs(t, err, errPQBadSignature)
++
++	// Signer outside the candidate list: (false, nil), like ECDSA.
++	ok, _, err = f.engine.verifyVoteSignature(f.chain, v, f.masternodes[3:])
++	require.False(t, ok)
++	require.NoError(t, err)
++
++	// No signer named.
++	anon := v.DeepCopy().(*types.Vote)
++	anon.PQSigner = common.Address{}
++	_, _, err = f.engine.verifyVoteSignature(f.chain, anon, f.masternodes)
++	require.ErrorIs(t, err, errPQSignerMissing)
++
++	// The same bytes do not verify as a timeout for the same hash: the
++	// FIPS 204 context separates message kinds.
++	ok, err = f.engine.verifyPQMessage(f.chain, voteHash(v), pqsig.KindTimeout, pqFork, v.PQSigner, v.Signature, f.masternodes)
++	require.False(t, ok)
++	require.ErrorIs(t, err, errPQBadSignature)
++
++	// Nor on another chain.
++	other := &pqChain{MockChainReader: f.chain.MockChainReader, cfg: &params.ChainConfig{ChainID: big.NewInt(50)}}
++	ok, err = f.engine.verifyPQMessage(other, voteHash(v), pqsig.KindVote, pqFork, v.PQSigner, v.Signature, f.masternodes)
++	require.False(t, ok)
++	require.ErrorIs(t, err, errPQBadSignature)
++}
++
++func TestPQSignerWithoutKey(t *testing.T) {
++	f := newPQFixture(t, 5, 4) // masternode 4 never registered
++	v := sampleVote(pqFork)
++	signVote(t, f, 4, v)
++	ok, _, err := f.engine.verifyVoteSignature(f.chain, v, f.masternodes)
++	require.False(t, ok)
++	require.ErrorIs(t, err, errPQSignerNoKey)
++}
++
++func TestPQNoLocalKey(t *testing.T) {
++	f := newPQFixture(t, 3, 3)
++	f.engine.signer = f.masternodes[0]
++	_, _, err := f.engine.signPQ(f.chain, common.Hash{1}, pqsig.KindVote)
++	require.ErrorIs(t, err, errNoPQKey)
++}
++
++// Pre-fork messages must stay canonical ECDSA: a PQ field on them is refused
++// before any signature work.
++func TestPQFieldsRejectedBeforeFork(t *testing.T) {
++	f := newPQFixture(t, 3, 3)
++	v := sampleVote(preForkGap)
++	v.Signature = make([]byte, 65)
++	v.PQSigner = f.masternodes[0]
++	_, _, err := f.engine.verifyVoteSignature(f.chain, v, f.masternodes)
++	require.ErrorIs(t, err, errPQFieldInECDSAMsg)
++
++	to := &types.Timeout{Round: 1, GapNumber: preForkGap, Signature: make([]byte, 65), PQSigner: f.masternodes[0]}
++	_, _, err = f.engine.verifyTimeoutSignature(f.chain, to, f.masternodes)
++	require.ErrorIs(t, err, errPQFieldInECDSAMsg)
++}
++
++func TestPQTimeoutSignVerify(t *testing.T) {
++	f := newPQFixture(t, 4, 4)
++	to := &types.Timeout{Round: 77, GapNumber: pqFork}
++	h := types.TimeoutSigHash(&types.TimeoutForSign{Round: to.Round, GapNumber: to.GapNumber})
++	sig, signer, err := f.as(1).signPQ(f.chain, h, pqsig.KindTimeout)
++	require.NoError(t, err)
++	to.Signature, to.PQSigner = sig, signer
++	ok, got, err := f.engine.verifyTimeoutSignature(f.chain, to, f.masternodes)
++	require.NoError(t, err)
++	require.True(t, ok)
++	require.Equal(t, f.masternodes[1], got)
++}
++
++var errBelow = errors.New("below threshold")
++
++func TestPQCertBuildAndVerify(t *testing.T) {
++	f := newPQFixture(t, 5, 5)
++	v := sampleVote(pqFork)
++	h := voteHash(v)
++	sigOf := func(i int) types.Signature {
++		s, _, err := f.as(i).signPQ(f.chain, h, pqsig.KindVote)
++		require.NoError(t, err)
++		return s
++	}
++	stranger, _ := pqsig.GenerateKey()
++	strangerSig, _ := stranger.Sign(h.Bytes(), pqContext(f.chain, pqsig.KindVote))
++
++	items := []pqSigned{
++		{f.masternodes[3], sigOf(3)},
++		{f.masternodes[0], sigOf(0)},
++		{f.masternodes[0], sigOf(0)},                 // duplicate signer
++		{f.masternodes[1], sigOf(4)},                 // wrong signature for the named signer
++		{common.HexToAddress("0xdead"), strangerSig}, // not a masternode
++		{f.masternodes[4], sigOf(4)},
++		{f.masternodes[2], make([]byte, pqsig.SignatureSize)}, // garbage
++	}
++	bitmap, sigs := f.engine.buildPQCert(f.chain, h, pqsig.KindVote, pqFork, items, f.masternodes)
++	idx, err := types.SignerIndices(bitmap, 5)
++	require.NoError(t, err)
++	require.Equal(t, []int{0, 3, 4}, idx, "one valid signature per masternode, index order")
++	require.Len(t, sigs, 3)
++
++	// 3 of 5 at threshold 0.667 is below 3.335.
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, bitmap, sigs, f.masternodes, 5, 0.667, errBelow), errBelow)
++
++	// Add masternode 1 properly: 4 of 5 passes.
++	items = append(items, pqSigned{f.masternodes[1], sigOf(1)})
++	bitmap, sigs = f.engine.buildPQCert(f.chain, h, pqsig.KindVote, pqFork, items, f.masternodes)
++	require.NoError(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, bitmap, sigs, f.masternodes, 5, 0.667, errBelow))
++
++	// Tampered signature.
++	bad := append([]types.Signature{}, sigs...)
++	bad[1] = append(types.Signature{}, bad[1]...)
++	bad[1][7] ^= 0x80
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, bitmap, bad, f.masternodes, 5, 0.667, errBelow), errPQBadSignature)
++
++	// Signatures out of index order.
++	swapped := append([]types.Signature{}, sigs...)
++	swapped[0], swapped[1] = swapped[1], swapped[0]
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, bitmap, swapped, f.masternodes, 5, 0.667, errBelow), errPQBadSignature)
++
++	// Count mismatch and non-canonical bitmaps.
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, bitmap, sigs[:3], f.masternodes, 5, 0.667, errBelow), errPQCertShape)
++	padded := append([]byte{}, bitmap...)
++	padded[0] |= 0x80 // bit 7 of a 5-node bitmap
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, padded, append(sigs, sigs[0]), f.masternodes, 5, 0.667, errBelow), errPQCertShape)
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, append(bitmap, 0), sigs, f.masternodes, 5, 0.667, errBelow), errPQCertShape)
++}
++
++// The geth one-key-quorum bug (dedup by signature bytes) must be impossible:
++// one key holder producing many distinct valid signatures still counts once.
++func TestPQOneKeyCannotForgeQuorum(t *testing.T) {
++	f := newPQFixture(t, 5, 5)
++	h := voteHash(sampleVote(pqFork))
++	ctx := pqContext(f.chain, pqsig.KindVote)
++
++	// Distinct, individually valid signatures from masternode 0 alone
++	// (randomized signing gives fresh bytes each time).
++	var pk mldsa44.PublicKey
++	require.NoError(t, pk.UnmarshalBinary(f.keys[0].PublicKey()))
++	_, sk := mldsa44.NewKeyFromSeed((*[32]byte)(f.keys[0].Seed()))
++	var many []types.Signature
++	for i := 0; i < 4; i++ {
++		s := make([]byte, pqsig.SignatureSize)
++		require.NoError(t, mldsa44.SignTo(sk, h.Bytes(), ctx, true, s))
++		require.True(t, mldsa44.Verify(&pk, h.Bytes(), ctx, s))
++		many = append(many, s)
++	}
++	require.NotEqual(t, many[0], many[1], "randomized signatures differ")
++
++	// Pooled under masternode 0 four times: the builder keeps one.
++	var items []pqSigned
++	for _, s := range many {
++		items = append(items, pqSigned{f.masternodes[0], s})
++	}
++	bitmap, sigs := f.engine.buildPQCert(f.chain, h, pqsig.KindVote, pqFork, items, f.masternodes)
++	require.Equal(t, 1, types.SignerCount(bitmap))
++	require.Len(t, sigs, 1)
++
++	// Presented as four different signers: they fail under the others' keys.
++	forged := types.NewSignerBitmap(5, []int{0, 1, 2, 3})
++	require.ErrorIs(t, f.engine.verifyPQCert(f.chain, h, pqsig.KindVote, pqFork, forged, many, f.masternodes, 5, 0.667, errBelow), errPQBadSignature)
++}
++
++func TestPQEligibilityFilter(t *testing.T) {
++	a, b, c := common.HexToAddress("0xa"), common.HexToAddress("0xb"), common.HexToAddress("0xc")
++	got := filterPQEligible([]common.Address{a, b, c}, map[common.Address]hexutil.Bytes{c: {1}, a: {1}})
++	require.Equal(t, []common.Address{a, c}, got, "order kept, keyless dropped")
++	require.Empty(t, filterPQEligible([]common.Address{a}, nil))
++}
++
++// setMappingBytes writes a Solidity long `bytes` value into
++// mapping(address => bytes) at slot, the layout the registry contract uses
++// (checked against the real bytecode in contracts/pqregistry).
++func setMappingBytes(st *state.StateDB, contract common.Address, slot uint64, key common.Address, val []byte) {
++	p := common.BigToHash(state.GetLocMappingAtKey(common.BytesToHash(key.Bytes()), slot))
++	st.SetState(contract, p, common.BigToHash(big.NewInt(int64(2*len(val)+1))))
++	base := crypto.Keccak256Hash(p.Bytes()).Big()
++	for i := 0; i*32 < len(val); i++ {
++		var w common.Hash
++		copy(w[:], val[i*32:])
++		st.SetState(contract, common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i)))), w)
++	}
++}
++
++func TestReadPQKeys(t *testing.T) {
++	st, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	require.NoError(t, err)
++	good, bad, absent := common.HexToAddress("0x1"), common.HexToAddress("0x2"), common.HexToAddress("0x3")
++
++	// No registry deployed: nil, so pre-fork snapshots are unchanged.
++	require.Nil(t, ReadPQKeys(st, []common.Address{good}))
++
++	st.SetCode(params.PQKeyRegistryAddress, pqregistry.RuntimeCode)
++	kg, _ := pqsig.GenerateKey()
++	popG, _ := kg.MakePoP(good)
++	setMappingBytes(st, params.PQKeyRegistryAddress, pqregistry.SlotPQKey, good, kg.PublicKey())
++	setMappingBytes(st, params.PQKeyRegistryAddress, pqregistry.SlotPQPoP, good, popG)
++
++	// "bad" registers someone else's public key with that key's PoP for
++	// "good": the PoP binds the candidate address, so it is ignored.
++	setMappingBytes(st, params.PQKeyRegistryAddress, pqregistry.SlotPQKey, bad, kg.PublicKey())
++	setMappingBytes(st, params.PQKeyRegistryAddress, pqregistry.SlotPQPoP, bad, popG)
++
++	keys := ReadPQKeys(st, []common.Address{good, bad, absent})
++	require.Len(t, keys, 1)
++	require.Equal(t, hexutil.Bytes(kg.PublicKey()), keys[good])
++}
++
++func TestMaybeInjectPQRegistry(t *testing.T) {
++	cfg := &params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap, PQConsensusBlock: big.NewInt(pqFork + 2*pqTestEpoch)}
++	x := &XDPoS_v2{config: cfg}
++	regBlock, ok := cfg.PQRegistryBlock()
++	require.True(t, ok)
++	require.EqualValues(t, pqFork, regBlock, "two epochs ahead of the fork")
++
++	st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	x.MaybeInjectPQRegistry(&types.Header{Number: big.NewInt(int64(regBlock - 1))}, st)
++	require.Zero(t, st.GetCodeSize(params.PQKeyRegistryAddress), "not before the registry block")
++	x.MaybeInjectPQRegistry(&types.Header{Number: big.NewInt(int64(regBlock))}, st)
++	require.Equal(t, pqregistry.RuntimeCode, st.GetCode(params.PQKeyRegistryAddress))
++
++	// Code already present (genesis alloc) is left alone.
++	st2, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	st2.SetCode(params.PQKeyRegistryAddress, []byte{0x60, 0x00})
++	x.MaybeInjectPQRegistry(&types.Header{Number: big.NewInt(int64(regBlock))}, st2)
++	require.Equal(t, []byte{0x60, 0x00}, st2.GetCode(params.PQKeyRegistryAddress))
++
++	// Disabled fork: never injects.
++	st3, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	(&XDPoS_v2{config: &params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap}}).MaybeInjectPQRegistry(&types.Header{Number: big.NewInt(int64(regBlock))}, st3)
++	require.Zero(t, st3.GetCodeSize(params.PQKeyRegistryAddress))
++}
+diff --git a/consensus/XDPoS/engines/engine_v2/snapshot.go b/consensus/XDPoS/engines/engine_v2/snapshot.go
+index b98e935..185d211 100644
+--- a/consensus/XDPoS/engines/engine_v2/snapshot.go
++++ b/consensus/XDPoS/engines/engine_v2/snapshot.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 
+ 	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+ 	"github.com/XinFinOrg/XDPoSChain/consensus"
+ 	"github.com/XinFinOrg/XDPoSChain/ethdb"
+ 	"github.com/XinFinOrg/XDPoSChain/log"
+@@ -20,6 +21,11 @@ type SnapshotV2 struct {
+ 	// candidates will get assigned on updateM1
+ 	// NOTE: must keep JSON tag "masterNodes", ref: PR #517
+ 	NextEpochCandidates []common.Address `json:"masterNodes"` // Set of authorized candidates nodes at this moment for next epoch
++
++	// PQKeys holds the ML-DSA-44 public keys of candidates registered in the PQ
++	// key registry at this gap block, only those whose proof of possession
++	// verified. Nil before the registry exists.
++	PQKeys map[common.Address]hexutil.Bytes `json:"pqKeys,omitempty"`
+ }
+ 
+ // create new snapshot for next epoch to use
+diff --git a/consensus/XDPoS/engines/engine_v2/timeout.go b/consensus/XDPoS/engines/engine_v2/timeout.go
+index 1b27c72..17161f6 100644
+--- a/consensus/XDPoS/engines/engine_v2/timeout.go
++++ b/consensus/XDPoS/engines/engine_v2/timeout.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/XinFinOrg/XDPoSChain/consensus"
+ 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+ 	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
+ 	"github.com/XinFinOrg/XDPoSChain/log"
+ )
+ 
+@@ -58,13 +59,17 @@ func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.Chai
+ 	timeoutRound := currentTimeoutMsg.(*types.Timeout).Round
+ 
+ 	emptySigner := common.Address{}
+-	var signatures []types.Signature
++	var (
++		signatures []types.Signature
++		pqItems    []pqSigned
++	)
+ 	for _, v := range pooledTimeouts {
+ 		t := v.(*types.Timeout)
+ 		if t.GetSigner() == emptySigner {
+ 			continue
+ 		}
+ 		signatures = append(signatures, t.Signature)
++		pqItems = append(pqItems, pqSigned{signer: t.GetSigner(), sig: t.Signature})
+ 	}
+ 
+ 	epochInfo, err := x.getTCEpochInfo(blockChainReader, timeoutRound)
+@@ -79,12 +84,21 @@ func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.Chai
+ 		Round:     timeoutRound,
+ 		GapNumber: gapNumber,
+ 	})
+-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedTimeoutObj, signatures, epochInfo.Masternodes)
+-	if err != nil {
+-		log.Warn("[onTimeoutPoolThresholdReached] some timeout signatures failed verification, continuing with valid subset", "error", err)
+-	}
+-	if len(duplicates) > 0 {
+-		log.Warn("[onTimeoutPoolThresholdReached] duplicate signers in timeout pool, dropping duplicates", "duplicates", duplicates)
++	var (
++		validSignatures []types.Signature
++		signerBitmap    []byte
++	)
++	if x.isPQGap(gapNumber) {
++		signerBitmap, validSignatures = x.buildPQCert(blockChainReader, signedTimeoutObj, pqsig.KindTimeout, gapNumber, pqItems, epochInfo.Masternodes)
++	} else {
++		var duplicates []common.Address
++		validSignatures, _, duplicates, err = x.verifyAllSignatures(signedTimeoutObj, signatures, epochInfo.Masternodes)
++		if err != nil {
++			log.Warn("[onTimeoutPoolThresholdReached] some timeout signatures failed verification, continuing with valid subset", "error", err)
++		}
++		if len(duplicates) > 0 {
++			log.Warn("[onTimeoutPoolThresholdReached] duplicate signers in timeout pool, dropping duplicates", "duplicates", duplicates)
++		}
+ 	}
+ 
+ 	certThreshold := x.config.V2.Config(uint64(timeoutRound)).CertThreshold
+@@ -97,6 +111,7 @@ func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.Chai
+ 		Round:      timeoutRound,
+ 		Signatures: validSignatures,
+ 		GapNumber:  gapNumber,
++		Signers:    signerBitmap,
+ 	}
+ 	err = x.processTC(blockChainReader, timeoutCert)
+ 	if err != nil {
+@@ -174,6 +189,20 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
+ 		Round:     timeoutCert.Round,
+ 		GapNumber: timeoutCert.GapNumber,
+ 	})
++	if x.isPQGap(timeoutCert.GapNumber) {
++		epochInfo, err := x.getTCEpochInfo(chain, timeoutCert.Round)
++		if err != nil {
++			return err
++		}
++		certThreshold := x.config.V2.Config(uint64(timeoutCert.Round)).CertThreshold
++		return x.verifyPQCert(chain, signedTimeoutObj, pqsig.KindTimeout, timeoutCert.GapNumber, timeoutCert.Signers, timeoutCert.Signatures, epochInfo.Masternodes, epochInfo.MasternodesLen, certThreshold, utils.ErrInvalidTCSignatures)
++	}
++	if timeoutCert.Signers != nil {
++		return errPQFieldInECDSAMsg
++	}
++	if err := x.checkTCDowngrade(chain, timeoutCert); err != nil {
++		return err
++	}
+ 	signatures, duplicates, err := RecoverUniqueSigners(signedTimeoutObj, timeoutCert.Signatures)
+ 	if err != nil {
+ 		log.Error("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
+@@ -286,10 +315,19 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
+ 		log.Debug("[sendTimeout] non-epoch-switch block found its epoch block and calculated the gapNumber", "epochSwitchInfo.EpochSwitchBlockInfo.Number", epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64(), "gapNumber", gapNumber)
+ 	}
+ 
+-	signedHash, err := x.signSignature(types.TimeoutSigHash(&types.TimeoutForSign{
++	timeoutHash := types.TimeoutSigHash(&types.TimeoutForSign{
+ 		Round:     x.currentRound,
+ 		GapNumber: gapNumber,
+-	}))
++	})
++	var (
++		signedHash types.Signature
++		pqSigner   common.Address
++	)
++	if x.isPQGap(gapNumber) {
++		signedHash, pqSigner, err = x.signPQ(chain, timeoutHash, pqsig.KindTimeout)
++	} else {
++		signedHash, err = x.signSignature(timeoutHash)
++	}
+ 	if err != nil {
+ 		log.Error("[sendTimeout] signSignature when sending out TC", "Error", err, "round", x.currentRound, "gap", gapNumber)
+ 		return err
+@@ -298,6 +336,7 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
+ 		Round:     x.currentRound,
+ 		Signature: signedHash,
+ 		GapNumber: gapNumber,
++		PQSigner:  pqSigner,
+ 	}
+ 
+ 	timeoutMsg.SetSigner(x.signer)
+diff --git a/consensus/XDPoS/engines/engine_v2/vote.go b/consensus/XDPoS/engines/engine_v2/vote.go
+index 06bcc29..359fe48 100644
+--- a/consensus/XDPoS/engines/engine_v2/vote.go
++++ b/consensus/XDPoS/engines/engine_v2/vote.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/XinFinOrg/XDPoSChain/consensus"
+ 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+ 	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
+ 	"github.com/XinFinOrg/XDPoSChain/log"
+ )
+ 
+@@ -35,10 +36,19 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
+ 	} else {
+ 		gapNumber = 0
+ 	}
+-	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
++	voteHash := types.VoteSigHash(&types.VoteForSign{
+ 		ProposedBlockInfo: blockInfo,
+ 		GapNumber:         gapNumber,
+-	}))
++	})
++	var (
++		signedHash types.Signature
++		pqSigner   common.Address
++	)
++	if x.isPQGap(gapNumber) {
++		signedHash, pqSigner, err = x.signPQ(chainReader, voteHash, pqsig.KindVote)
++	} else {
++		signedHash, err = x.signSignature(voteHash)
++	}
+ 	if err != nil {
+ 		log.Error("signSignature when sending out Vote", "BlockInfoHash", blockInfo.Hash, "Error", err)
+ 		return err
+@@ -49,6 +59,7 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
+ 		ProposedBlockInfo: blockInfo,
+ 		Signature:         signedHash,
+ 		GapNumber:         gapNumber,
++		PQSigner:          pqSigner,
+ 	}
+ 
+ 	err = x.voteHandler(chainReader, voteMsg)
+@@ -148,11 +159,7 @@ func (x *XDPoS_v2) verifyVotes(chain consensus.ChainReader, votes map[common.Has
+ 				log.Debug("[verifyVotes] find a vote does not belong to final masternodes", "signer", signerAddress)
+ 				return
+ 			}
+-			signedVote := types.VoteSigHash(&types.VoteForSign{
+-				ProposedBlockInfo: v.ProposedBlockInfo,
+-				GapNumber:         v.GapNumber,
+-			})
+-			verified, masterNode, err := x.verifyMsgSignature(signedVote, v.Signature, masternodes)
++			verified, masterNode, err := x.verifyVoteSignature(chain, v, masternodes)
+ 			if err != nil {
+ 				log.Warn("[verifyVotes] error while verifying vote signature", "error", err.Error())
+ 				return
+@@ -176,11 +183,15 @@ In the engine v2, we will need to generate and process QC
+ */
+ func (x *XDPoS_v2) onVotePoolThresholdReached(chain consensus.ChainReader, pooledVotes map[common.Hash]utils.PoolObj, currentVoteMsg utils.PoolObj, proposedBlockHeader *types.Header) error {
+ 	// The signature list may contain empty entey. we only care the ones with values
+-	var validSignatures []types.Signature
++	var (
++		validSignatures []types.Signature
++		pqItems         []pqSigned
++	)
+ 	emptySigner := common.Address{}
+ 	for _, vote := range pooledVotes {
+ 		if vote.GetSigner() != emptySigner {
+ 			validSignatures = append(validSignatures, vote.(*types.Vote).Signature)
++			pqItems = append(pqItems, pqSigned{signer: vote.GetSigner(), sig: vote.(*types.Vote).Signature})
+ 		}
+ 	}
+ 
+@@ -196,12 +207,18 @@ func (x *XDPoS_v2) onVotePoolThresholdReached(chain consensus.ChainReader, poole
+ 		ProposedBlockInfo: currentVoteMsg.(*types.Vote).ProposedBlockInfo,
+ 		GapNumber:         currentVoteMsg.(*types.Vote).GapNumber,
+ 	})
+-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedVoteObj, validSignatures, epochInfo.Masternodes)
+-	if err != nil {
+-		log.Warn("[onVotePoolThresholdReached] some vote signatures failed verification, continuing with valid subset", "error", err)
+-	}
+-	if len(duplicates) > 0 {
+-		log.Warn("[onVotePoolThresholdReached] duplicate signers in vote pool, dropping duplicates", "duplicates", duplicates)
++	var signerBitmap []byte
++	if x.isPQGap(currentVoteMsg.(*types.Vote).GapNumber) {
++		signerBitmap, validSignatures = x.buildPQCert(chain, signedVoteObj, pqsig.KindVote, currentVoteMsg.(*types.Vote).GapNumber, pqItems, epochInfo.Masternodes)
++	} else {
++		var duplicates []common.Address
++		validSignatures, _, duplicates, err = x.verifyAllSignatures(signedVoteObj, validSignatures, epochInfo.Masternodes)
++		if err != nil {
++			log.Warn("[onVotePoolThresholdReached] some vote signatures failed verification, continuing with valid subset", "error", err)
++		}
++		if len(duplicates) > 0 {
++			log.Warn("[onVotePoolThresholdReached] duplicate signers in vote pool, dropping duplicates", "duplicates", duplicates)
++		}
+ 	}
+ 
+ 	// Skip and wait for the next vote to process again if valid votes is less than what we required
+@@ -215,6 +232,7 @@ func (x *XDPoS_v2) onVotePoolThresholdReached(chain consensus.ChainReader, poole
+ 		ProposedBlockInfo: currentVoteMsg.(*types.Vote).ProposedBlockInfo,
+ 		Signatures:        validSignatures,
+ 		GapNumber:         currentVoteMsg.(*types.Vote).GapNumber,
++		Signers:           signerBitmap,
+ 	}
+ 	err = x.processQC(chain, quorumCert)
+ 	if err != nil {
+diff --git a/consensus/XDPoS/pq_registry_finalize_test.go b/consensus/XDPoS/pq_registry_finalize_test.go
+new file mode 100644
+index 0000000..7377605
+--- /dev/null
++++ b/consensus/XDPoS/pq_registry_finalize_test.go
+@@ -0,0 +1,61 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package XDPoS
++
++import (
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/contracts/pqregistry"
++	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
++	"github.com/XinFinOrg/XDPoSChain/core/state"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/params"
++)
++
++// Regression: the registry block (PQConsensusBlock - 2 epochs) can fall in the
++// V1 era. The injection used to sit in the V2 engine's Finalize, which never
++// runs for V1 blocks, so on a devnet with V2 at 2700 and the fork at 3150 the
++// registry was never deployed. XDPoS.Finalize must inject it for either engine.
++func TestPQRegistryInjectedInV1Era(t *testing.T) {
++	cfg := params.TestXDPoSMockChainConfig.Clone()
++	switchBlock := cfg.XDPoS.V2.SwitchBlock.Uint64()
++	// First gap block after the switch.
++	pq := switchBlock - switchBlock%cfg.XDPoS.Epoch + cfg.XDPoS.Epoch - cfg.XDPoS.Gap
++	if pq <= switchBlock {
++		pq += cfg.XDPoS.Epoch
++	}
++	cfg.XDPoS.PQConsensusBlock = new(big.Int).SetUint64(pq)
++	regBlock, ok := cfg.XDPoS.PQRegistryBlock()
++	if !ok {
++		t.Fatal("registry block not defined")
++	}
++	if cfg.XDPoS.BlockConsensusVersion(new(big.Int).SetUint64(regBlock)) == params.ConsensusEngineVersion2 {
++		t.Fatalf("test setup: registry block %d should be in the V1 era (switch %d)", regBlock, switchBlock)
++	}
++
++	engine := NewFaker(rawdb.NewMemoryDatabase(), cfg)
++	chain := &stubChainReader{config: cfg, headersByHash: map[common.Hash]*types.Header{}, headersByNumber: map[uint64]*types.Header{}, blocksByHashNo: map[blockKey]*types.Block{}}
++	parent := &types.Header{Number: new(big.Int).SetUint64(regBlock - 1), GasLimit: 8_000_000}
++	chain.headersByHash[parent.Hash()] = parent
++	chain.headersByNumber[regBlock-1] = parent
++
++	st, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	if err != nil {
++		t.Fatal(err)
++	}
++	header := &types.Header{Number: new(big.Int).SetUint64(regBlock), ParentHash: parent.Hash(), GasLimit: 8_000_000}
++	block, err := engine.Finalize(chain, header, st, nil, nil, nil, nil)
++	if err != nil {
++		t.Fatalf("V1 Finalize at the registry block: %v", err)
++	}
++	if got := st.GetCode(params.PQKeyRegistryAddress); string(got) != string(pqregistry.RuntimeCode) {
++		t.Fatalf("registry not injected at V1-era block %d (code %d bytes)", regBlock, len(got))
++	}
++	// The injection is part of the block's state root.
++	if block.Root() != st.IntermediateRoot(cfg.IsEIP158(header.Number)) {
++		t.Fatal("state root does not include the registry")
++	}
++}
+diff --git a/contracts/pqregistry/bytecode.go b/contracts/pqregistry/bytecode.go
+new file mode 100644
+index 0000000..04fd228
+--- /dev/null
++++ b/contracts/pqregistry/bytecode.go
+@@ -0,0 +1,20 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Code generated from contract/PQKeyRegistry.sol. DO NOT EDIT BY HAND.
++//
++// Regenerate with:
++//
++//	solc 0.8.30 --evm-version london --optimize --bin-runtime contract/PQKeyRegistry.sol
++
++package pqregistry
++
++import "github.com/XinFinOrg/XDPoSChain/common"
++
++// RuntimeCode is the deployed bytecode of PQKeyRegistry.
++var RuntimeCode = common.FromHex("608060405234801561001057600080fd5b50600436106100415760003560e01c8063786cd4d714610046578063cb51cdea1461005b578063f86420ec14610084575b600080fd5b61005961005436600461044d565b610097565b005b61006e6100693660046104d5565b610339565b60405161007b91906104f9565b60405180910390f35b61006e6100923660046104d5565b6103d3565b61052083146100ed5760405162461bcd60e51b815260206004820152601e60248201527f50514b657952656769737472793a207075626c6963206b65792073697a65000060448201526064015b60405180910390fd5b610974811461013e5760405162461bcd60e51b815260206004820152601760248201527f50514b657952656769737472793a20506f502073697a6500000000000000000060448201526064016100e4565b6001600160a01b0385166000908152602081905260409020805461016190610547565b1590506101ba5760405162461bcd60e51b815260206004820152602160248201527f50514b657952656769737472793a20616c7265616479207265676973746572656044820152601960fa1b60648201526084016100e4565b336001600160a01b0386161480610242575060405163b642facd60e01b81526001600160a01b0386166004820152339060889063b642facd90602401602060405180830381865afa158015610213573d6000803e3d6000fd5b505050506040513d601f19601f820116820180604052508101906102379190610581565b6001600160a01b0316145b6102b45760405162461bcd60e51b815260206004820152603c60248201527f50514b657952656769737472793a2073656e646572206973206e65697468657260448201527f207468652063616e646964617465206e6f7220697473206f776e65720000000060648201526084016100e4565b6001600160a01b03851660009081526020819052604090206102d7848683610603565b506001600160a01b03851660009081526001602052604090206102fb828483610603565b5060405133906001600160a01b038716907fc9342a8fdb7b354f11082d3e922a6009015b6e52fc4b283a521ea9a7c64e6cbe90600090a35050505050565b6001602052600090815260409020805461035290610547565b80601f016020809104026020016040519081016040528092919081815260200182805461037e90610547565b80156103cb5780601f106103a0576101008083540402835291602001916103cb565b820191906000526020600020905b8154815290600101906020018083116103ae57829003601f168201915b505050505081565b6000602081905290815260409020805461035290610547565b6001600160a01b038116811461040157600080fd5b50565b60008083601f84011261041657600080fd5b50813567ffffffffffffffff81111561042e57600080fd5b60208301915083602082850101111561044657600080fd5b9250929050565b60008060008060006060868803121561046557600080fd5b8535610470816103ec565b9450602086013567ffffffffffffffff81111561048c57600080fd5b61049888828901610404565b909550935050604086013567ffffffffffffffff8111156104b857600080fd5b6104c488828901610404565b969995985093965092949392505050565b6000602082840312156104e757600080fd5b81356104f2816103ec565b9392505050565b602081526000825180602084015260005b81811015610527576020818601810151604086840101520161050a565b506000604082850101526040601f19601f83011684010191505092915050565b600181811c9082168061055b57607f821691505b60208210810361057b57634e487b7160e01b600052602260045260246000fd5b50919050565b60006020828403121561059357600080fd5b81516104f2816103ec565b634e487b7160e01b600052604160045260246000fd5b601f8211156105fe57806000526020600020601f840160051c810160208510156105db5750805b601f840160051c820191505b818110156105fb57600081556001016105e7565b50505b505050565b67ffffffffffffffff83111561061b5761061b61059e565b61062f836106298354610547565b836105b4565b6000601f841160018114610663576000851561064b5750838201355b600019600387901b1c1916600186901b1783556105fb565b600083815260209020601f19861690835b828110156106945786850135825560209485019460019092019101610674565b50868210156106b15760001960f88860031b161c19848701351681555b505060018560011b018355505050505056fea264697066735822122082e72bcb62ca0b64d47393f7c4a8f8073482d557f2498dd4f9b0ca0d4985531864736f6c634300081e0033")
+diff --git a/contracts/pqregistry/contract/PQKeyRegistry.sol b/contracts/pqregistry/contract/PQKeyRegistry.sol
+new file mode 100644
+index 0000000..e42f711
+--- /dev/null
++++ b/contracts/pqregistry/contract/PQKeyRegistry.sol
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++pragma solidity 0.8.30;
++
++interface IXDCValidator {
++    function getCandidateOwner(address candidate) external view returns (address);
++}
++
++/// @title PQKeyRegistry
++/// @notice Masternode candidates register their ML-DSA-44 public key and a
++/// proof of possession here. Nodes read the storage directly at each gap block
++/// (core/state/statedb_pq.go) and verify the PoP off-chain, as the EVM has no
++/// ML-DSA precompile; a key with a bad PoP is ignored.
++///
++/// STORAGE LAYOUT IS CONSENSUS-CRITICAL: slot 0 = pqKey, slot 1 = pqPoP.
++///
++/// Keys are write-once in this version. A rotation that ECDSA alone could
++/// authorize would let a quantum attacker who forges the owner's ECDSA
++/// signature replace a masternode's PQ key, so rotation is left to a later
++/// version that requires a signature by the old PQ key.
++contract PQKeyRegistry {
++    mapping(address => bytes) public pqKey; // slot 0
++    mapping(address => bytes) public pqPoP; // slot 1
++
++    uint256 private constant PUBLIC_KEY_SIZE = 1312; // ML-DSA-44
++    uint256 private constant SIGNATURE_SIZE = 2420; // ML-DSA-44
++
++    IXDCValidator private constant VALIDATOR =
++        IXDCValidator(0x0000000000000000000000000000000000000088);
++
++    event PQKeyRegistered(address indexed candidate, address indexed sender);
++
++    function register(address candidate, bytes calldata pk, bytes calldata pop) external {
++        require(pk.length == PUBLIC_KEY_SIZE, "PQKeyRegistry: public key size");
++        require(pop.length == SIGNATURE_SIZE, "PQKeyRegistry: PoP size");
++        require(pqKey[candidate].length == 0, "PQKeyRegistry: already registered");
++        require(
++            msg.sender == candidate || VALIDATOR.getCandidateOwner(candidate) == msg.sender,
++            "PQKeyRegistry: sender is neither the candidate nor its owner"
++        );
++        pqKey[candidate] = pk;
++        pqPoP[candidate] = pop;
++        emit PQKeyRegistered(candidate, msg.sender);
++    }
++}
+diff --git a/contracts/pqregistry/contract/build/IXDCValidator.abi b/contracts/pqregistry/contract/build/IXDCValidator.abi
+new file mode 100644
+index 0000000..bd7a73a
+--- /dev/null
++++ b/contracts/pqregistry/contract/build/IXDCValidator.abi
+@@ -0,0 +1 @@
++[{"inputs":[{"internalType":"address","name":"candidate","type":"address"}],"name":"getCandidateOwner","outputs":[{"internalType":"address","name":"","type":"address"}],"stateMutability":"view","type":"function"}]
+\ No newline at end of file
+diff --git a/contracts/pqregistry/contract/build/IXDCValidator.bin-runtime b/contracts/pqregistry/contract/build/IXDCValidator.bin-runtime
+new file mode 100644
+index 0000000..e69de29
+diff --git a/contracts/pqregistry/contract/build/IXDCValidator_storage.json b/contracts/pqregistry/contract/build/IXDCValidator_storage.json
+new file mode 100644
+index 0000000..325d004
+--- /dev/null
++++ b/contracts/pqregistry/contract/build/IXDCValidator_storage.json
+@@ -0,0 +1 @@
++{"storage":[]}
+\ No newline at end of file
+diff --git a/contracts/pqregistry/contract/build/PQKeyRegistry.abi b/contracts/pqregistry/contract/build/PQKeyRegistry.abi
+new file mode 100644
+index 0000000..110e8b7
+--- /dev/null
++++ b/contracts/pqregistry/contract/build/PQKeyRegistry.abi
+@@ -0,0 +1 @@
++[{"anonymous":false,"inputs":[{"indexed":true,"internalType":"address","name":"candidate","type":"address"},{"indexed":true,"internalType":"address","name":"sender","type":"address"}],"name":"PQKeyRegistered","type":"event"},{"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"pqKey","outputs":[{"internalType":"bytes","name":"","type":"bytes"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"pqPoP","outputs":[{"internalType":"bytes","name":"","type":"bytes"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"address","name":"candidate","type":"address"},{"internalType":"bytes","name":"pk","type":"bytes"},{"internalType":"bytes","name":"pop","type":"bytes"}],"name":"register","outputs":[],"stateMutability":"nonpayable","type":"function"}]
+\ No newline at end of file
+diff --git a/contracts/pqregistry/contract/build/PQKeyRegistry.bin-runtime b/contracts/pqregistry/contract/build/PQKeyRegistry.bin-runtime
+new file mode 100644
+index 0000000..88daf08
+--- /dev/null
++++ b/contracts/pqregistry/contract/build/PQKeyRegistry.bin-runtime
+@@ -0,0 +1 @@
++608060405234801561001057600080fd5b50600436106100415760003560e01c8063786cd4d714610046578063cb51cdea1461005b578063f86420ec14610084575b600080fd5b61005961005436600461044d565b610097565b005b61006e6100693660046104d5565b610339565b60405161007b91906104f9565b60405180910390f35b61006e6100923660046104d5565b6103d3565b61052083146100ed5760405162461bcd60e51b815260206004820152601e60248201527f50514b657952656769737472793a207075626c6963206b65792073697a65000060448201526064015b60405180910390fd5b610974811461013e5760405162461bcd60e51b815260206004820152601760248201527f50514b657952656769737472793a20506f502073697a6500000000000000000060448201526064016100e4565b6001600160a01b0385166000908152602081905260409020805461016190610547565b1590506101ba5760405162461bcd60e51b815260206004820152602160248201527f50514b657952656769737472793a20616c7265616479207265676973746572656044820152601960fa1b60648201526084016100e4565b336001600160a01b0386161480610242575060405163b642facd60e01b81526001600160a01b0386166004820152339060889063b642facd90602401602060405180830381865afa158015610213573d6000803e3d6000fd5b505050506040513d601f19601f820116820180604052508101906102379190610581565b6001600160a01b0316145b6102b45760405162461bcd60e51b815260206004820152603c60248201527f50514b657952656769737472793a2073656e646572206973206e65697468657260448201527f207468652063616e646964617465206e6f7220697473206f776e65720000000060648201526084016100e4565b6001600160a01b03851660009081526020819052604090206102d7848683610603565b506001600160a01b03851660009081526001602052604090206102fb828483610603565b5060405133906001600160a01b038716907fc9342a8fdb7b354f11082d3e922a6009015b6e52fc4b283a521ea9a7c64e6cbe90600090a35050505050565b6001602052600090815260409020805461035290610547565b80601f016020809104026020016040519081016040528092919081815260200182805461037e90610547565b80156103cb5780601f106103a0576101008083540402835291602001916103cb565b820191906000526020600020905b8154815290600101906020018083116103ae57829003601f168201915b505050505081565b6000602081905290815260409020805461035290610547565b6001600160a01b038116811461040157600080fd5b50565b60008083601f84011261041657600080fd5b50813567ffffffffffffffff81111561042e57600080fd5b60208301915083602082850101111561044657600080fd5b9250929050565b60008060008060006060868803121561046557600080fd5b8535610470816103ec565b9450602086013567ffffffffffffffff81111561048c57600080fd5b61049888828901610404565b909550935050604086013567ffffffffffffffff8111156104b857600080fd5b6104c488828901610404565b969995985093965092949392505050565b6000602082840312156104e757600080fd5b81356104f2816103ec565b9392505050565b602081526000825180602084015260005b81811015610527576020818601810151604086840101520161050a565b506000604082850101526040601f19601f83011684010191505092915050565b600181811c9082168061055b57607f821691505b60208210810361057b57634e487b7160e01b600052602260045260246000fd5b50919050565b60006020828403121561059357600080fd5b81516104f2816103ec565b634e487b7160e01b600052604160045260246000fd5b601f8211156105fe57806000526020600020601f840160051c810160208510156105db5750805b601f840160051c820191505b818110156105fb57600081556001016105e7565b50505b505050565b67ffffffffffffffff83111561061b5761061b61059e565b61062f836106298354610547565b836105b4565b6000601f841160018114610663576000851561064b5750838201355b600019600387901b1c1916600186901b1783556105fb565b600083815260209020601f19861690835b828110156106945786850135825560209485019460019092019101610674565b50868210156106b15760001960f88860031b161c19848701351681555b505060018560011b018355505050505056fea264697066735822122082e72bcb62ca0b64d47393f7c4a8f8073482d557f2498dd4f9b0ca0d4985531864736f6c634300081e0033
+\ No newline at end of file
+diff --git a/contracts/pqregistry/contract/build/PQKeyRegistry_storage.json b/contracts/pqregistry/contract/build/PQKeyRegistry_storage.json
+new file mode 100644
+index 0000000..71ad207
+--- /dev/null
++++ b/contracts/pqregistry/contract/build/PQKeyRegistry_storage.json
+@@ -0,0 +1 @@
++{"storage":[{"astId":14,"contract":"PQKeyRegistry.sol:PQKeyRegistry","label":"pqKey","offset":0,"slot":"0","type":"t_mapping(t_address,t_bytes_storage)"},{"astId":18,"contract":"PQKeyRegistry.sol:PQKeyRegistry","label":"pqPoP","offset":0,"slot":"1","type":"t_mapping(t_address,t_bytes_storage)"}],"types":{"t_address":{"encoding":"inplace","label":"address","numberOfBytes":"20"},"t_bytes_storage":{"encoding":"bytes","label":"bytes","numberOfBytes":"32"},"t_mapping(t_address,t_bytes_storage)":{"encoding":"mapping","key":"t_address","label":"mapping(address => bytes)","numberOfBytes":"32","value":"t_bytes_storage"}}}
+\ No newline at end of file
+diff --git a/contracts/pqregistry/pqregistry.go b/contracts/pqregistry/pqregistry.go
+new file mode 100644
+index 0000000..844a2a9
+--- /dev/null
++++ b/contracts/pqregistry/pqregistry.go
+@@ -0,0 +1,52 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Package pqregistry holds the post-quantum key registry system contract
++// (contract/PQKeyRegistry.sol): its runtime code, which is placed at
++// params.PQKeyRegistryAddress ahead of XDPoS.PQConsensusBlock, its storage
++// layout, which nodes read directly, and calldata packing for register.
++//
++// The bytecode is consensus-critical once a chain has injected it: changing it
++// changes the state root of the injection block.
++package pqregistry
++
++import (
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++)
++
++// Storage slots read by nodes. Must match the contract layout.
++const (
++	SlotPQKey uint64 = 0
++	SlotPQPoP uint64 = 1
++)
++
++// RegisterSelector is the selector of register(address,bytes,bytes).
++var RegisterSelector = common.FromHex("786cd4d7")
++
++// PackRegister ABI-encodes a call to register(candidate, pk, pop).
++func PackRegister(candidate common.Address, pk, pop []byte) []byte {
++	word := func(n int) []byte { return common.LeftPadBytes(big.NewInt(int64(n)).Bytes(), 32) }
++	dyn := func(b []byte) []byte {
++		out := word(len(b))
++		out = append(out, b...)
++		if pad := len(b) % 32; pad != 0 {
++			out = append(out, make([]byte, 32-pad)...)
++		}
++		return out
++	}
++	pkEnc, popEnc := dyn(pk), dyn(pop)
++	data := append([]byte{}, RegisterSelector...)
++	data = append(data, common.LeftPadBytes(candidate.Bytes(), 32)...)
++	data = append(data, word(3*32)...)            // offset of pk
++	data = append(data, word(3*32+len(pkEnc))...) // offset of pop
++	data = append(data, pkEnc...)
++	data = append(data, popEnc...)
++	return data
++}
+diff --git a/contracts/pqregistry/pqregistry_test.go b/contracts/pqregistry/pqregistry_test.go
+new file mode 100644
+index 0000000..50a5974
+--- /dev/null
++++ b/contracts/pqregistry/pqregistry_test.go
+@@ -0,0 +1,96 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package pqregistry_test
++
++import (
++	"bytes"
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/contracts/pqregistry"
++	"github.com/XinFinOrg/XDPoSChain/core/state"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/core/vm/runtime"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/XinFinOrg/XDPoSChain/params"
++)
++
++func newRegistryState(t *testing.T) *state.StateDB {
++	t.Helper()
++	st, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
++	if err != nil {
++		t.Fatal(err)
++	}
++	st.SetCode(params.PQKeyRegistryAddress, pqregistry.RuntimeCode)
++	return st
++}
++
++func call(t *testing.T, st *state.StateDB, from common.Address, data []byte) error {
++	t.Helper()
++	_, _, err := runtime.Call(params.PQKeyRegistryAddress, data, &runtime.Config{
++		State:       st,
++		Origin:      from,
++		GasLimit:    10_000_000,
++		BlockNumber: big.NewInt(1),
++	})
++	return err
++}
++
++// Runs the real bytecode in the EVM, then reads the stored values back the way
++// nodes do, straight from storage.
++func TestRegisterAndReadBack(t *testing.T) {
++	st := newRegistryState(t)
++	k, err := pqsig.GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	candidate := common.HexToAddress("0x00000000000000000000000000000000000c0ffe")
++	pop, _ := k.MakePoP(candidate)
++
++	if err := call(t, st, candidate, pqregistry.PackRegister(candidate, k.PublicKey(), pop)); err != nil {
++		t.Fatalf("register reverted: %v", err)
++	}
++	gotPK := st.GetMappingBytes(params.PQKeyRegistryAddress, pqregistry.SlotPQKey, candidate)
++	gotPoP := st.GetMappingBytes(params.PQKeyRegistryAddress, pqregistry.SlotPQPoP, candidate)
++	if !bytes.Equal(gotPK, k.PublicKey()) {
++		t.Fatalf("stored public key mismatch: len %d", len(gotPK))
++	}
++	if !bytes.Equal(gotPoP, pop) {
++		t.Fatalf("stored PoP mismatch: len %d", len(gotPoP))
++	}
++	if err := pqsig.VerifyPoP(candidate, gotPK, gotPoP); err != nil {
++		t.Fatal(err)
++	}
++
++	// Write-once.
++	k2, _ := pqsig.GenerateKey()
++	pop2, _ := k2.MakePoP(candidate)
++	if err := call(t, st, candidate, pqregistry.PackRegister(candidate, k2.PublicKey(), pop2)); err == nil {
++		t.Fatal("second registration accepted")
++	}
++	// Unregistered address reads as empty.
++	if st.GetMappingBytes(params.PQKeyRegistryAddress, pqregistry.SlotPQKey, common.HexToAddress("0x1234")) != nil {
++		t.Fatal("unregistered address has a key")
++	}
++}
++
++func TestRegisterRejects(t *testing.T) {
++	st := newRegistryState(t)
++	// 0x88 has no code here, so getCandidateOwner reverts and only
++	// msg.sender == candidate can register.
++	k, _ := pqsig.GenerateKey()
++	candidate := common.HexToAddress("0xaaaa")
++	pop, _ := k.MakePoP(candidate)
++
++	if err := call(t, st, common.HexToAddress("0xbbbb"), pqregistry.PackRegister(candidate, k.PublicKey(), pop)); err == nil {
++		t.Fatal("stranger registered a key for a candidate")
++	}
++	if err := call(t, st, candidate, pqregistry.PackRegister(candidate, k.PublicKey()[:100], pop)); err == nil {
++		t.Fatal("short public key accepted")
++	}
++	if err := call(t, st, candidate, pqregistry.PackRegister(candidate, k.PublicKey(), pop[:100])); err == nil {
++		t.Fatal("short PoP accepted")
++	}
++}
+diff --git a/core/pq_registry_address_test.go b/core/pq_registry_address_test.go
+new file mode 100644
+index 0000000..111af00
+--- /dev/null
++++ b/core/pq_registry_address_test.go
+@@ -0,0 +1,68 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package core
++
++import (
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/core/vm"
++	"github.com/XinFinOrg/XDPoSChain/params"
++)
++
++// The PQ key registry is injected into state at a fixed address. It must not
++// land on a contract any built-in network already has in genesis (0x90 was
++// the first choice and is the XDC randomize contract), nor on a precompile,
++// nor on any XDC system address. 0x92 was the second choice and is
++// TradingStateAddrBinary: XDCx reads the data of a block author's tx to it as
++// the XDCx trading-state root, so registering a key halted the chain
++// ("missing trie node <register calldata>") on devnet 20199.
++func TestPQRegistryAddressIsFree(t *testing.T) {
++	reg := params.PQKeyRegistryAddress
++	for name, g := range map[string]*Genesis{
++		"mainnet": DefaultGenesisBlock(),
++		"testnet": DefaultTestnetGenesisBlock(),
++		"devnet":  DefaultDevnetGenesisBlock(),
++	} {
++		if _, taken := g.Alloc[reg]; taken {
++			t.Errorf("%s genesis already allocates %s", name, reg.Hex())
++		}
++	}
++	for _, rules := range []params.Rules{params.MainnetChainConfig.Rules(nil), {IsOsaka: true, IsPrague: true, IsCancun: true, IsBerlin: true, IsIstanbul: true, IsByzantium: true}} {
++		for _, p := range vm.ActivePrecompiles(rules) {
++			if p == reg {
++				t.Errorf("registry address %s is a precompile", p.Hex())
++			}
++		}
++	}
++	for name, sys := range map[string]common.Address{
++		"BlockSigners":                     common.BlockSignersBinary,
++		"MasternodeVotingSMC":              common.MasternodeVotingSMCBinary,
++		"RandomizeSMC":                     common.RandomizeSMCBinary,
++		"FoundationAddr":                   common.FoundationAddrBinary,
++		"TeamAddr":                         common.TeamAddrBinary,
++		"XDCXAddr":                         common.XDCXAddrBinary,
++		"TradingStateAddr":                 common.TradingStateAddrBinary,
++		"XDCXLendingAddress":               common.XDCXLendingAddressBinary,
++		"XDCXLendingFinalizedTradeAddress": common.XDCXLendingFinalizedTradeAddressBinary,
++		"XDCNativeAddress":                 common.XDCNativeAddressBinary,
++		"LendingLockAddress":               common.LendingLockAddressBinary,
++		"MintedRecordAddress":              common.MintedRecordAddressBinary,
++	} {
++		if reg == sys {
++			t.Errorf("registry address %s is the XDC system address %s", reg.Hex(), name)
++		}
++	}
++	// Registration is an ordinary EVM call: a tx to the registry must not be
++	// treated as a special (native, nonce-skipping) transaction.
++	tx := types.NewTransaction(0, reg, big.NewInt(0), 100000, big.NewInt(1), []byte{0x78, 0x6c, 0xd4, 0xd7})
++	if tx.IsNonEVMTx() {
++		t.Errorf("a tx to registry address %s is a special (non-EVM) transaction", reg.Hex())
++	}
++	if tx.IsSkipNonceTransaction() {
++		t.Errorf("a tx to registry address %s skips the nonce check", reg.Hex())
++	}
++}
+diff --git a/core/state/statedb_pq.go b/core/state/statedb_pq.go
+new file mode 100644
+index 0000000..c2d88d7
+--- /dev/null
++++ b/core/state/statedb_pq.go
+@@ -0,0 +1,53 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package state
++
++import (
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++)
++
++// maxMappingBytesLen bounds GetMappingBytes. The PQ registry stores at most a
++// 2420-byte signature per entry; anything longer is not a value it wrote.
++const maxMappingBytesLen = 8 * 1024
++
++// GetMappingBytes reads the Solidity `bytes` value stored at mapping[key], for
++// a `mapping(address => bytes)` declared at the given slot of contract.
++//
++// Solidity keeps a short value (< 32 bytes) inline in the slot, with 2*len in
++// the lowest byte, and a long value as 2*len+1 in the slot with the data in
++// consecutive slots starting at keccak256(slot). It returns nil for an empty or
++// over-long value.
++func (s *StateDB) GetMappingBytes(contract common.Address, slot uint64, key common.Address) []byte {
++	p := common.BigToHash(GetLocMappingAtKey(common.BytesToHash(key.Bytes()), slot))
++	head := s.GetState(contract, p)
++	if head[31]&1 == 0 {
++		// Short form.
++		n := int(head[31] / 2)
++		if n == 0 {
++			return nil
++		}
++		return common.CopyBytes(head[:n])
++	}
++	lenBig := new(big.Int).Rsh(head.Big(), 1)
++	if !lenBig.IsInt64() || lenBig.Int64() > maxMappingBytesLen {
++		return nil
++	}
++	n := int(lenBig.Int64())
++	out := make([]byte, 0, n+31)
++	base := crypto.Keccak256Hash(p.Bytes()).Big()
++	for i := 0; len(out) < n; i++ {
++		loc := common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i))))
++		word := s.GetState(contract, loc)
++		out = append(out, word[:]...)
++	}
++	return out[:n]
++}
+diff --git a/core/types/consensus_v2.go b/core/types/consensus_v2.go
+index 5fc28c2..d2e1068 100644
+--- a/core/types/consensus_v2.go
++++ b/core/types/consensus_v2.go
+@@ -5,6 +5,7 @@ import (
+ 	"math/big"
+ 
+ 	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+ 	"github.com/XinFinOrg/XDPoSChain/rlp"
+ )
+ 
+@@ -31,6 +32,11 @@ type Vote struct {
+ 	ProposedBlockInfo *BlockInfo     `json:"proposedBlockInfo"`
+ 	Signature         Signature      `json:"signature"`
+ 	GapNumber         uint64         `json:"gapNumber"`
++	// PQSigner names the signer of a post-quantum vote. ML-DSA has no public
++	// key recovery, so the signer has to travel with the message. It is empty
++	// (and omitted from the encoding) for ECDSA votes, which keeps their RLP and
++	// hash unchanged.
++	PQSigner common.Address `json:"pqSigner,omitempty" rlp:"optional"`
+ }
+ 
+ func (v *Vote) DeepCopy() interface{} {
+@@ -44,6 +50,7 @@ func (v *Vote) DeepCopy() interface{} {
+ 		ProposedBlockInfo: proposedBlockInfoCopy,
+ 		Signature:         v.Signature.DeepCopy().(Signature),
+ 		GapNumber:         v.GapNumber,
++		PQSigner:          v.PQSigner,
+ 	}
+ }
+ 
+@@ -70,6 +77,8 @@ type Timeout struct {
+ 	Round     Round
+ 	Signature Signature
+ 	GapNumber uint64
++	// PQSigner: see Vote.PQSigner.
++	PQSigner common.Address `rlp:"optional"`
+ }
+ 
+ func (t *Timeout) DeepCopy() interface{} {
+@@ -78,6 +87,7 @@ func (t *Timeout) DeepCopy() interface{} {
+ 		Round:     t.Round,
+ 		Signature: t.Signature.DeepCopy().(Signature),
+ 		GapNumber: t.GapNumber,
++		PQSigner:  t.PQSigner,
+ 	}
+ }
+ 
+@@ -119,6 +129,7 @@ func (s *SyncInfo) DeepCopy() interface{} {
+ 			},
+ 			Signatures: sigsCopy,
+ 			GapNumber:  s.HighestQuorumCert.GapNumber,
++			Signers:    common.CopyBytes(s.HighestQuorumCert.Signers),
+ 		}
+ 	}
+ 
+@@ -132,6 +143,7 @@ func (s *SyncInfo) DeepCopy() interface{} {
+ 			Round:      s.HighestTimeoutCert.Round,
+ 			Signatures: sigsCopy,
+ 			GapNumber:  s.HighestTimeoutCert.GapNumber,
++			Signers:    common.CopyBytes(s.HighestTimeoutCert.Signers),
+ 		}
+ 	}
+ 	return &SyncInfo{
+@@ -149,6 +161,11 @@ type QuorumCert struct {
+ 	ProposedBlockInfo *BlockInfo  `json:"proposedBlockInfo"`
+ 	Signatures        []Signature `json:"signatures"`
+ 	GapNumber         uint64      `json:"gapNumber"`
++	// Signers is the post-quantum signer bitmap: bit i (LSB-first within each
++	// byte) set means masternode i of the epoch signed, and Signatures holds one
++	// signature per set bit, in index order. Nil for ECDSA certificates, whose
++	// signers are recovered, so their encoding is unchanged.
++	Signers hexutil.Bytes `json:"signers,omitempty" rlp:"optional"`
+ }
+ 
+ // Timeout Certificate struct in XDPoS 2.0
+@@ -156,6 +173,8 @@ type TimeoutCert struct {
+ 	Round      Round
+ 	Signatures []Signature
+ 	GapNumber  uint64
++	// Signers: see QuorumCert.Signers.
++	Signers hexutil.Bytes `rlp:"optional"`
+ }
+ 
+ // The parsed extra fields in block header in XDPoS 2.0 (excluding the version byte)
+diff --git a/core/types/consensus_v2_pq.go b/core/types/consensus_v2_pq.go
+new file mode 100644
+index 0000000..488d3bb
+--- /dev/null
++++ b/core/types/consensus_v2_pq.go
+@@ -0,0 +1,68 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package types
++
++import (
++	"errors"
++	"math/bits"
++)
++
++// Signer bitmaps for post-quantum QCs and TCs.
++//
++// Bit i (LSB-first within each byte) refers to masternode i of the epoch the
++// certificate belongs to. The bitmap has exactly ceil(n/8) bytes for an epoch of
++// n masternodes, and every bit at or past n must be clear, so each set of
++// signers has one encoding only.
++
++var (
++	ErrSignerBitmapLength  = errors.New("signer bitmap length does not match the masternode count")
++	ErrSignerBitmapPadding = errors.New("signer bitmap sets a bit past the masternode count")
++)
++
++// SignerBitmapLen is the bitmap length in bytes for n masternodes.
++func SignerBitmapLen(n int) int { return (n + 7) / 8 }
++
++// NewSignerBitmap returns a bitmap with the given masternode indices set.
++// Indices must lie in [0, n).
++func NewSignerBitmap(n int, indices []int) []byte {
++	b := make([]byte, SignerBitmapLen(n))
++	for _, i := range indices {
++		b[i/8] |= 1 << (uint(i) % 8)
++	}
++	return b
++}
++
++// SignerIndices validates bitmap against n masternodes and returns the set
++// indices in ascending order.
++func SignerIndices(bitmap []byte, n int) ([]int, error) {
++	if len(bitmap) != SignerBitmapLen(n) {
++		return nil, ErrSignerBitmapLength
++	}
++	if rem := n % 8; rem != 0 && bitmap[len(bitmap)-1]>>uint(rem) != 0 {
++		return nil, ErrSignerBitmapPadding
++	}
++	out := make([]int, 0, SignerCount(bitmap))
++	for byteIdx, v := range bitmap {
++		for v != 0 {
++			bit := bits.TrailingZeros8(v)
++			out = append(out, byteIdx*8+bit)
++			v &= v - 1
++		}
++	}
++	return out, nil
++}
++
++// SignerCount is the number of set bits.
++func SignerCount(bitmap []byte) int {
++	c := 0
++	for _, v := range bitmap {
++		c += bits.OnesCount8(v)
++	}
++	return c
++}
+diff --git a/core/types/consensus_v2_pq_test.go b/core/types/consensus_v2_pq_test.go
+new file mode 100644
+index 0000000..23bb1ff
+--- /dev/null
++++ b/core/types/consensus_v2_pq_test.go
+@@ -0,0 +1,144 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package types
++
++import (
++	"bytes"
++	"math/big"
++	"reflect"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/rlp"
++)
++
++// The pre-PQ shapes, copied from main before the optional fields were added.
++type legacyVote struct {
++	ProposedBlockInfo *BlockInfo
++	Signature         Signature
++	GapNumber         uint64
++}
++type legacyTimeout struct {
++	Round     Round
++	Signature Signature
++	GapNumber uint64
++}
++type legacyQC struct {
++	ProposedBlockInfo *BlockInfo
++	Signatures        []Signature
++	GapNumber         uint64
++}
++type legacyTC struct {
++	Round      Round
++	Signatures []Signature
++	GapNumber  uint64
++}
++
++func sampleInfo() *BlockInfo {
++	return &BlockInfo{Hash: common.HexToHash("0xabcd"), Round: 7, Number: big.NewInt(901)}
++}
++
++func mustRLP(t *testing.T, v interface{}) []byte {
++	t.Helper()
++	b, err := rlp.EncodeToBytes(v)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++// ECDSA-era messages must encode, and therefore hash, exactly as before:
++// otherwise every historical header (its extra embeds a QC) would change hash.
++func TestLegacyEncodingUnchanged(t *testing.T) {
++	sig := Signature(bytes.Repeat([]byte{1}, 65))
++	cases := []struct {
++		name     string
++		now, old interface{}
++	}{
++		{"vote", &Vote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450},
++			&legacyVote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450}},
++		{"timeout", &Timeout{Round: 9, Signature: sig, GapNumber: 450},
++			&legacyTimeout{Round: 9, Signature: sig, GapNumber: 450}},
++		{"qc", &QuorumCert{ProposedBlockInfo: sampleInfo(), Signatures: []Signature{sig, sig}, GapNumber: 450},
++			&legacyQC{ProposedBlockInfo: sampleInfo(), Signatures: []Signature{sig, sig}, GapNumber: 450}},
++		{"tc", &TimeoutCert{Round: 9, Signatures: []Signature{sig}, GapNumber: 450},
++			&legacyTC{Round: 9, Signatures: []Signature{sig}, GapNumber: 450}},
++	}
++	for _, c := range cases {
++		if !bytes.Equal(mustRLP(t, c.now), mustRLP(t, c.old)) {
++			t.Errorf("%s: encoding changed", c.name)
++		}
++	}
++	if (&Vote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450}).Hash() != rlpHash(&legacyVote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450}) {
++		t.Error("vote hash changed")
++	}
++}
++
++// Old encodings decode into the new structs with empty PQ fields.
++func TestLegacyDecodes(t *testing.T) {
++	sig := Signature(bytes.Repeat([]byte{2}, 65))
++	var qc QuorumCert
++	if err := rlp.DecodeBytes(mustRLP(t, &legacyQC{ProposedBlockInfo: sampleInfo(), Signatures: []Signature{sig}, GapNumber: 1}), &qc); err != nil {
++		t.Fatal(err)
++	}
++	if qc.Signers != nil {
++		t.Fatal("legacy QC decoded with a bitmap")
++	}
++	var v Vote
++	if err := rlp.DecodeBytes(mustRLP(t, &legacyVote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 1}), &v); err != nil {
++		t.Fatal(err)
++	}
++	if v.PQSigner != (common.Address{}) {
++		t.Fatal("legacy vote decoded with a PQ signer")
++	}
++}
++
++func TestPQRoundTrip(t *testing.T) {
++	sig := Signature(bytes.Repeat([]byte{3}, 2420))
++	qc := &QuorumCert{ProposedBlockInfo: sampleInfo(), Signatures: []Signature{sig, sig}, GapNumber: 450, Signers: NewSignerBitmap(5, []int{0, 3})}
++	var got QuorumCert
++	if err := rlp.DecodeBytes(mustRLP(t, qc), &got); err != nil {
++		t.Fatal(err)
++	}
++	if !reflect.DeepEqual(qc, &got) {
++		t.Fatal("QC round trip mismatch")
++	}
++	v := &Vote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450, PQSigner: common.HexToAddress("0x5")}
++	var gv Vote
++	if err := rlp.DecodeBytes(mustRLP(t, v), &gv); err != nil {
++		t.Fatal(err)
++	}
++	if gv.PQSigner != v.PQSigner || v.Hash() == (&Vote{ProposedBlockInfo: sampleInfo(), Signature: sig, GapNumber: 450}).Hash() {
++		t.Fatal("PQ signer lost or not hashed")
++	}
++	// Deep copies keep the PQ fields.
++	if v.DeepCopy().(*Vote).PQSigner != v.PQSigner {
++		t.Fatal("vote DeepCopy dropped PQSigner")
++	}
++	si := (&SyncInfo{HighestQuorumCert: qc, HighestTimeoutCert: &TimeoutCert{Round: 1, Signers: []byte{1}}}).DeepCopy().(*SyncInfo)
++	if !bytes.Equal(si.HighestQuorumCert.Signers, qc.Signers) || !bytes.Equal(si.HighestTimeoutCert.Signers, []byte{1}) {
++		t.Fatal("SyncInfo DeepCopy dropped a bitmap")
++	}
++}
++
++func TestSignerBitmap(t *testing.T) {
++	b := NewSignerBitmap(108, []int{0, 7, 8, 107})
++	if len(b) != 14 || SignerCount(b) != 4 {
++		t.Fatalf("len %d count %d", len(b), SignerCount(b))
++	}
++	idx, err := SignerIndices(b, 108)
++	if err != nil || !reflect.DeepEqual(idx, []int{0, 7, 8, 107}) {
++		t.Fatalf("indices %v err %v", idx, err)
++	}
++	if _, err := SignerIndices(b, 100); err != ErrSignerBitmapLength {
++		t.Fatalf("wrong length accepted: %v", err)
++	}
++	// Bit 5 of a 5-node bitmap is padding.
++	if _, err := SignerIndices([]byte{0x20}, 5); err != ErrSignerBitmapPadding {
++		t.Fatalf("padding bit accepted: %v", err)
++	}
++	if idx, err := SignerIndices([]byte{0x1f}, 5); err != nil || len(idx) != 5 {
++		t.Fatalf("full 5-node bitmap: %v %v", idx, err)
++	}
++}
+diff --git a/crypto/pqsig/keyfile.go b/crypto/pqsig/keyfile.go
+new file mode 100644
+index 0000000..cadeff2
+--- /dev/null
++++ b/crypto/pqsig/keyfile.go
+@@ -0,0 +1,92 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package pqsig
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++
++	"github.com/XinFinOrg/XDPoSChain/accounts/keystore"
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
++)
++
++// keyFileJSON is the on-disk form of a PQ key: the 32-byte seed encrypted with
++// the same scrypt + AES-128-CTR envelope as the secp256k1 keystore. The public
++// key and address are stored in clear so a file can be inspected without the
++// password.
++type keyFileJSON struct {
++	Version   int                 `json:"version"`
++	Scheme    string              `json:"scheme"`
++	Address   common.Address      `json:"address"`
++	PublicKey hexutil.Bytes       `json:"publicKey"`
++	Crypto    keystore.CryptoJSON `json:"crypto"`
++}
++
++const keyFileVersion = 1
++
++// EncryptKey seals k for the masternode address under password.
++// Light scrypt parameters are for tests only.
++func EncryptKey(k *PrivateKey, address common.Address, password string, scryptN, scryptP int) ([]byte, error) {
++	cj, err := keystore.EncryptDataV3(k.Seed(), []byte(password), scryptN, scryptP)
++	if err != nil {
++		return nil, err
++	}
++	return json.MarshalIndent(keyFileJSON{
++		Version:   keyFileVersion,
++		Scheme:    "ML-DSA-44",
++		Address:   address,
++		PublicKey: k.PublicKey(),
++		Crypto:    cj,
++	}, "", "  ")
++}
++
++// DecryptKey opens a key file and checks that the seed reproduces the public
++// key stored next to it.
++func DecryptKey(data []byte, password string) (*PrivateKey, common.Address, error) {
++	var kf keyFileJSON
++	if err := json.Unmarshal(data, &kf); err != nil {
++		return nil, common.Address{}, err
++	}
++	if kf.Version != keyFileVersion || kf.Scheme != "ML-DSA-44" {
++		return nil, common.Address{}, fmt.Errorf("pqsig: unsupported key file version %d scheme %q", kf.Version, kf.Scheme)
++	}
++	seed, err := keystore.DecryptDataV3(kf.Crypto, password)
++	if err != nil {
++		return nil, common.Address{}, err
++	}
++	k, err := FromSeed(seed)
++	if err != nil {
++		return nil, common.Address{}, err
++	}
++	if string(k.PublicKey()) != string(kf.PublicKey) {
++		return nil, common.Address{}, errors.New("pqsig: key file public key does not match its seed")
++	}
++	return k, kf.Address, nil
++}
++
++// LoadKeyFile reads and decrypts a key file from disk.
++func LoadKeyFile(path, password string) (*PrivateKey, common.Address, error) {
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil, common.Address{}, err
++	}
++	return DecryptKey(data, password)
++}
++
++// InspectKeyFile returns the clear-text address and public key of a key file.
++func InspectKeyFile(data []byte) (common.Address, []byte, error) {
++	var kf keyFileJSON
++	if err := json.Unmarshal(data, &kf); err != nil {
++		return common.Address{}, nil, err
++	}
++	return kf.Address, kf.PublicKey, nil
++}
+diff --git a/crypto/pqsig/pqsig.go b/crypto/pqsig/pqsig.go
+new file mode 100644
+index 0000000..89aeead
+--- /dev/null
++++ b/crypto/pqsig/pqsig.go
+@@ -0,0 +1,172 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Package pqsig wraps ML-DSA-44 (FIPS 204) for XDPoS 2.0 post-quantum consensus
++// signatures: votes, timeouts and the proof of possession a masternode publishes
++// with its key in the PQ key registry.
++//
++// Signing is deterministic (FIPS 204 "randomized = false"). Consensus does not
++// need fresh randomness, and a deterministic signature means an honest node that
++// re-sends a vote produces the same bytes, so the vote pool does not fill with
++// copies. Verifiers must still never deduplicate by signature bytes: a dishonest
++// key holder can produce any number of distinct valid signatures.
++package pqsig
++
++import (
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++)
++
++const (
++	// SchemeMLDSA44 is the scheme id stored next to a registered key.
++	SchemeMLDSA44 byte = 1
++
++	PublicKeySize = mldsa44.PublicKeySize // 1312
++	SignatureSize = mldsa44.SignatureSize // 2420
++	SeedSize      = mldsa44.SeedSize      // 32
++)
++
++// Message kinds, used to build the FIPS 204 context string. A signature made
++// for one kind never verifies as another.
++const (
++	KindVote    = "VOTE"
++	KindTimeout = "TIMEOUT"
++	kindPoP     = "POP"
++)
++
++var (
++	ErrPublicKeySize = fmt.Errorf("pqsig: public key must be %d bytes", PublicKeySize)
++	ErrSignatureSize = fmt.Errorf("pqsig: signature must be %d bytes", SignatureSize)
++	ErrSeedSize      = fmt.Errorf("pqsig: seed must be %d bytes", SeedSize)
++)
++
++// ConsensusContext returns the context string for a consensus message kind on
++// a chain: "XDPoS2-<KIND>:<chainID>". Binding the chain id keeps a vote from one
++// network from being replayed on another that shares masternode keys.
++func ConsensusContext(kind string, chainID *big.Int) []byte {
++	id := "0"
++	if chainID != nil {
++		id = chainID.String()
++	}
++	return []byte("XDPoS2-" + kind + ":" + id)
++}
++
++// PrivateKey is an ML-DSA-44 signing key together with the seed it came from.
++type PrivateKey struct {
++	seed [SeedSize]byte
++	sk   *mldsa44.PrivateKey
++	pub  []byte
++}
++
++// GenerateKey creates a new key from a random seed.
++func GenerateKey() (*PrivateKey, error) {
++	var seed [SeedSize]byte
++	if _, err := rand.Read(seed[:]); err != nil {
++		return nil, err
++	}
++	return newFromSeed(seed), nil
++}
++
++// FromSeed rebuilds a key from its 32-byte seed.
++func FromSeed(seed []byte) (*PrivateKey, error) {
++	if len(seed) != SeedSize {
++		return nil, ErrSeedSize
++	}
++	var s [SeedSize]byte
++	copy(s[:], seed)
++	return newFromSeed(s), nil
++}
++
++func newFromSeed(seed [SeedSize]byte) *PrivateKey {
++	pk, sk := mldsa44.NewKeyFromSeed(&seed)
++	return &PrivateKey{seed: seed, sk: sk, pub: pk.Bytes()}
++}
++
++// Seed returns a copy of the key's seed. It is the secret to back up.
++func (k *PrivateKey) Seed() []byte { return common.CopyBytes(k.seed[:]) }
++
++// PublicKey returns a copy of the packed public key.
++func (k *PrivateKey) PublicKey() []byte { return common.CopyBytes(k.pub) }
++
++// Sign signs msg under ctx, deterministically.
++func (k *PrivateKey) Sign(msg, ctx []byte) ([]byte, error) {
++	sig := make([]byte, SignatureSize)
++	if err := mldsa44.SignTo(k.sk, msg, ctx, false, sig); err != nil {
++		return nil, err
++	}
++	return sig, nil
++}
++
++// PublicKey is a parsed ML-DSA-44 public key. Parsing costs more than a
++// verification's hashing, so callers that verify many messages from the same
++// signer should keep the parsed form.
++type PublicKey struct {
++	pk *mldsa44.PublicKey
++}
++
++// ParsePublicKey checks the length and unpacks a public key.
++func ParsePublicKey(b []byte) (*PublicKey, error) {
++	if len(b) != PublicKeySize {
++		return nil, ErrPublicKeySize
++	}
++	pk := new(mldsa44.PublicKey)
++	if err := pk.UnmarshalBinary(b); err != nil {
++		return nil, err
++	}
++	return &PublicKey{pk: pk}, nil
++}
++
++// Verify reports whether sig is a valid signature of msg under ctx.
++func (p *PublicKey) Verify(msg, ctx, sig []byte) bool {
++	if p == nil || p.pk == nil || len(sig) != SignatureSize {
++		return false
++	}
++	return mldsa44.Verify(p.pk, msg, ctx, sig)
++}
++
++// Verify parses pub and verifies sig. It returns false for malformed input.
++func Verify(pub, msg, ctx, sig []byte) bool {
++	p, err := ParsePublicKey(pub)
++	if err != nil {
++		return false
++	}
++	return p.Verify(msg, ctx, sig)
++}
++
++// PoPMessage is what a proof of possession signs: the candidate address bound
++// to its public key. A PoP stops a node from registering someone else's public
++// key as its own: without signer recovery, that would let it claim their votes.
++func PoPMessage(candidate common.Address, pub []byte) []byte {
++	return crypto.Keccak256([]byte("XDPoS2-PQ-POP"), candidate.Bytes(), pub)
++}
++
++// MakePoP signs the proof of possession for candidate.
++func (k *PrivateKey) MakePoP(candidate common.Address) ([]byte, error) {
++	return k.Sign(PoPMessage(candidate, k.pub), []byte("XDPoS2-"+kindPoP))
++}
++
++// VerifyPoP checks a proof of possession. A key without a valid PoP must be
++// ignored, as if it had never been registered.
++func VerifyPoP(candidate common.Address, pub, pop []byte) error {
++	if len(pub) != PublicKeySize {
++		return ErrPublicKeySize
++	}
++	if len(pop) != SignatureSize {
++		return ErrSignatureSize
++	}
++	if !Verify(pub, PoPMessage(candidate, pub), []byte("XDPoS2-"+kindPoP), pop) {
++		return errors.New("pqsig: invalid proof of possession")
++	}
++	return nil
++}
+diff --git a/crypto/pqsig/pqsig_test.go b/crypto/pqsig/pqsig_test.go
+new file mode 100644
+index 0000000..2216bdc
+--- /dev/null
++++ b/crypto/pqsig/pqsig_test.go
+@@ -0,0 +1,173 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package pqsig
++
++import (
++	"bytes"
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/accounts/keystore"
++	"github.com/XinFinOrg/XDPoSChain/common"
++)
++
++func mustKey(t testing.TB) *PrivateKey {
++	t.Helper()
++	k, err := GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k
++}
++
++func TestSignVerify(t *testing.T) {
++	k := mustKey(t)
++	msg := []byte("block info hash")
++	ctx := ConsensusContext(KindVote, big.NewInt(20116))
++	sig, err := k.Sign(msg, ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(sig) != SignatureSize || len(k.PublicKey()) != PublicKeySize {
++		t.Fatalf("sizes: sig %d pub %d", len(sig), len(k.PublicKey()))
++	}
++	if !Verify(k.PublicKey(), msg, ctx, sig) {
++		t.Fatal("valid signature rejected")
++	}
++	// Wrong kind, wrong chain, wrong message, tampered signature, wrong key.
++	if Verify(k.PublicKey(), msg, ConsensusContext(KindTimeout, big.NewInt(20116)), sig) {
++		t.Fatal("vote signature verified as timeout")
++	}
++	if Verify(k.PublicKey(), msg, ConsensusContext(KindVote, big.NewInt(50)), sig) {
++		t.Fatal("signature replayed across chains")
++	}
++	if Verify(k.PublicKey(), []byte("other"), ctx, sig) {
++		t.Fatal("signature verified for another message")
++	}
++	bad := bytes.Clone(sig)
++	bad[100] ^= 1
++	if Verify(k.PublicKey(), msg, ctx, bad) {
++		t.Fatal("tampered signature verified")
++	}
++	if Verify(mustKey(t).PublicKey(), msg, ctx, sig) {
++		t.Fatal("signature verified under another key")
++	}
++	// Malformed lengths are rejected, not panicking.
++	if Verify(k.PublicKey()[:10], msg, ctx, sig) || Verify(k.PublicKey(), msg, ctx, sig[:10]) {
++		t.Fatal("malformed input accepted")
++	}
++}
++
++func TestDeterministic(t *testing.T) {
++	k := mustKey(t)
++	ctx := ConsensusContext(KindVote, big.NewInt(1))
++	a, _ := k.Sign([]byte("m"), ctx)
++	b, _ := k.Sign([]byte("m"), ctx)
++	if !bytes.Equal(a, b) {
++		t.Fatal("signing is not deterministic")
++	}
++}
++
++func TestSeedRoundTrip(t *testing.T) {
++	k := mustKey(t)
++	k2, err := FromSeed(k.Seed())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(k.PublicKey(), k2.PublicKey()) {
++		t.Fatal("seed does not reproduce key")
++	}
++	if _, err := FromSeed(make([]byte, 5)); err == nil {
++		t.Fatal("short seed accepted")
++	}
++}
++
++func TestPoP(t *testing.T) {
++	k := mustKey(t)
++	me := common.HexToAddress("0x1")
++	other := common.HexToAddress("0x2")
++	pop, err := k.MakePoP(me)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := VerifyPoP(me, k.PublicKey(), pop); err != nil {
++		t.Fatal(err)
++	}
++	// Another candidate cannot reuse my key with my PoP.
++	if VerifyPoP(other, k.PublicKey(), pop) == nil {
++		t.Fatal("PoP accepted for another candidate")
++	}
++	// A vote-context signature over the PoP message is not a PoP.
++	sig, _ := k.Sign(PoPMessage(me, k.PublicKey()), ConsensusContext(KindVote, nil))
++	if VerifyPoP(me, k.PublicKey(), sig) == nil {
++		t.Fatal("vote signature accepted as PoP")
++	}
++}
++
++func TestKeyFile(t *testing.T) {
++	k := mustKey(t)
++	addr := common.HexToAddress("0xabc")
++	data, err := EncryptKey(k, addr, "pw", keystore.LightScryptN, keystore.LightScryptP)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if bytes.Contains(data, k.Seed()) {
++		t.Fatal("seed stored in clear")
++	}
++	k2, a2, err := DecryptKey(data, "pw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a2 != addr || !bytes.Equal(k2.PublicKey(), k.PublicKey()) {
++		t.Fatal("round trip mismatch")
++	}
++	if _, _, err := DecryptKey(data, "wrong"); err == nil {
++		t.Fatal("wrong password accepted")
++	}
++	ia, ipub, err := InspectKeyFile(data)
++	if err != nil || ia != addr || !bytes.Equal(ipub, k.PublicKey()) {
++		t.Fatal("inspect mismatch")
++	}
++}
++
++// Phase 1 microbenchmarks.
++func BenchmarkSign(b *testing.B) {
++	k := mustKey(b)
++	ctx := ConsensusContext(KindVote, big.NewInt(50))
++	msg := make([]byte, 32)
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		if _, err := k.Sign(msg, ctx); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
++
++func BenchmarkVerifyParsed(b *testing.B) {
++	k := mustKey(b)
++	ctx := ConsensusContext(KindVote, big.NewInt(50))
++	msg := make([]byte, 32)
++	sig, _ := k.Sign(msg, ctx)
++	p, _ := ParsePublicKey(k.PublicKey())
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		if !p.Verify(msg, ctx, sig) {
++			b.Fatal("verify failed")
++		}
++	}
++}
++
++func BenchmarkVerifyUnparsed(b *testing.B) {
++	k := mustKey(b)
++	ctx := ConsensusContext(KindVote, big.NewInt(50))
++	msg := make([]byte, 32)
++	sig, _ := k.Sign(msg, ctx)
++	pub := k.PublicKey()
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		if !Verify(pub, msg, ctx, sig) {
++			b.Fatal("verify failed")
++		}
++	}
++}
+diff --git a/eth/backend.go b/eth/backend.go
+index 7f0c014..f00a6ab 100644
+--- a/eth/backend.go
++++ b/eth/backend.go
+@@ -125,6 +125,9 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
+ 		networkID = chainConfig.ChainId.Uint64()
+ 	}
+ 	common.CopyConstants(networkID)
++	if err := chainConfig.ApplyXDCForks(); err != nil {
++		return nil, err
++	}
+ 
+ 	log.Info(strings.Repeat("-", 153))
+ 	for _, line := range strings.Split(chainConfig.Description(), "\n") {
+@@ -501,6 +504,12 @@ func (e *Ethereum) StartStaking(local bool) error {
+ 			return fmt.Errorf("signer missing: %v", err)
+ 		}
+ 		XDPoS.Authorize(eb, wallet.SignHash)
++		if e.config.PQKeyFile != "" {
++			if err := e.authorizePQ(XDPoS, eb); err != nil {
++				log.Error("Cannot load the post-quantum signing key", "file", e.config.PQKeyFile, "err", err)
++				return err
++			}
++		}
+ 	}
+ 	if local {
+ 		// If local (CPU) mining is started, we can disable the transaction rejection
+diff --git a/eth/backend_pq.go b/eth/backend_pq.go
+new file mode 100644
+index 0000000..f78fd45
+--- /dev/null
++++ b/eth/backend_pq.go
+@@ -0,0 +1,44 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package eth
++
++import (
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/XinFinOrg/XDPoSChain/log"
++)
++
++// authorizePQ loads --pq.keyfile and gives it to the engine. The key file
++// names the masternode it belongs to; it must be the etherbase, or the node
++// would sign votes under one address with another node's key.
++func (e *Ethereum) authorizePQ(engine *XDPoS.XDPoS, etherbase common.Address) error {
++	password := ""
++	if e.config.PQPasswordFile != "" {
++		raw, err := os.ReadFile(e.config.PQPasswordFile)
++		if err != nil {
++			return fmt.Errorf("reading --pq.password: %w", err)
++		}
++		password = strings.TrimRight(string(raw), "\r\n")
++	}
++	key, owner, err := pqsig.LoadKeyFile(e.config.PQKeyFile, password)
++	if err != nil {
++		return err
++	}
++	if owner != etherbase {
++		return fmt.Errorf("PQ key file belongs to %s, but the etherbase is %s", owner.Hex(), etherbase.Hex())
++	}
++	engine.AuthorizePQ(key)
++	log.Info("Post-quantum signing key loaded", "address", owner, "scheme", "ML-DSA-44")
++	return nil
++}
+diff --git a/eth/bft/bft_handler.go b/eth/bft/bft_handler.go
+index 267153d..5f7bc8a 100644
+--- a/eth/bft/bft_handler.go
++++ b/eth/bft/bft_handler.go
+@@ -86,6 +86,11 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
+ 		return nil
+ 	}
+ 
++	if !wellFormedSig(vote.Signature) {
++		log.Debug("[Vote] Discarded propagated vote, malformed signature", "peer", peer, "sigLen", len(vote.Signature))
++		return nil
++	}
++
+ 	verified, err := b.consensus.verifyVote(b.blockChainReader, vote)
+ 
+ 	if err != nil {
+@@ -113,6 +118,10 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
+ 	return nil
+ }
+ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
++	if timeout == nil || !wellFormedSig(timeout.Signature) {
++		log.Debug("[Timeout] Discarded propagated timeout, malformed", "peer", peer)
++		return nil
++	}
+ 	log.Debug("Receive Timeout", "timeout", timeout)
+ 
+ 	gapNum := timeout.GapNumber
+@@ -153,6 +162,11 @@ func (b *Bfter) SyncInfo(peer string, syncInfo *types.SyncInfo) error {
+ 		return nil
+ 	}
+ 
++	if !wellFormedSyncInfo(syncInfo) {
++		log.Debug("[SyncInfo] Discarded propagated syncInfo, malformed certificate", "peer", peer)
++		return nil
++	}
++
+ 	verified, err := b.consensus.verifySyncInfo(b.blockChainReader, syncInfo)
+ 	if err != nil {
+ 		log.Error("Verify BFT SyncInfo", "error", err)
+diff --git a/eth/bft/pq_bounds.go b/eth/bft/pq_bounds.go
+new file mode 100644
+index 0000000..3511f65
+--- /dev/null
++++ b/eth/bft/pq_bounds.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package bft
++
++import (
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++)
++
++// Cheap shape bounds applied before any signature work. They only drop input
++// no valid message can have; the engine still decides validity. With ML-DSA a
++// signature is ~37x larger than ECDSA, so an unbounded certificate is a much
++// bigger decode-and-verify lever than it was.
++const (
++	ecdsaSigLen = 65
++	// maxCertSignatures bounds signatures per QC/TC. Mainnet runs 108
++	// masternodes; this leaves ample room for config growth.
++	maxCertSignatures = 1024
++)
++
++// wellFormedSig bounds a signature's size. Exact lengths are left to the
++// engine, which rejects anything that is neither ECDSA nor ML-DSA-44.
++func wellFormedSig(sig types.Signature) bool {
++	return len(sig) <= max(ecdsaSigLen, pqsig.SignatureSize)
++}
++
++func wellFormedCert(sigs []types.Signature, signers []byte) bool {
++	if len(sigs) > maxCertSignatures || len(signers) > types.SignerBitmapLen(maxCertSignatures) {
++		return false
++	}
++	// ECDSA certificates carry no bitmap; PQ ones carry exactly one bit per
++	// signature.
++	if signers != nil && types.SignerCount(signers) != len(sigs) {
++		return false
++	}
++	for _, s := range sigs {
++		if !wellFormedSig(s) {
++			return false
++		}
++	}
++	return true
++}
++
++func wellFormedSyncInfo(si *types.SyncInfo) bool {
++	if qc := si.HighestQuorumCert; qc != nil && !wellFormedCert(qc.Signatures, qc.Signers) {
++		return false
++	}
++	if tc := si.HighestTimeoutCert; tc != nil && !wellFormedCert(tc.Signatures, tc.Signers) {
++		return false
++	}
++	return true
++}
+diff --git a/eth/bft/pq_bounds_test.go b/eth/bft/pq_bounds_test.go
+new file mode 100644
+index 0000000..156a54e
+--- /dev/null
++++ b/eth/bft/pq_bounds_test.go
+@@ -0,0 +1,41 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package bft
++
++import (
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++)
++
++func TestPQShapeBounds(t *testing.T) {
++	if !wellFormedSig(make([]byte, 65)) || !wellFormedSig(make([]byte, pqsig.SignatureSize)) {
++		t.Fatal("valid sizes rejected")
++	}
++	if wellFormedSig(make([]byte, pqsig.SignatureSize+1)) {
++		t.Fatal("oversized signature accepted")
++	}
++
++	pqSig := types.Signature(make([]byte, pqsig.SignatureSize))
++	if !wellFormedCert([]types.Signature{pqSig, pqSig}, types.NewSignerBitmap(5, []int{1, 3})) {
++		t.Fatal("well-formed PQ cert rejected")
++	}
++	if !wellFormedCert([]types.Signature{make([]byte, 65)}, nil) {
++		t.Fatal("ECDSA cert rejected")
++	}
++	if wellFormedCert([]types.Signature{pqSig}, types.NewSignerBitmap(5, []int{1, 3})) {
++		t.Fatal("bitmap/signature count mismatch accepted")
++	}
++	if wellFormedCert(make([]types.Signature, maxCertSignatures+1), nil) {
++		t.Fatal("too many signatures accepted")
++	}
++	if wellFormedCert(nil, make([]byte, types.SignerBitmapLen(maxCertSignatures)+1)) {
++		t.Fatal("oversized bitmap accepted")
++	}
++	si := &types.SyncInfo{HighestQuorumCert: &types.QuorumCert{Signatures: []types.Signature{pqSig}, Signers: []byte{0x03}}}
++	if wellFormedSyncInfo(si) {
++		t.Fatal("malformed QC inside SyncInfo accepted")
++	}
++}
+diff --git a/eth/ethconfig/config.go b/eth/ethconfig/config.go
+index 9cb5c58..2118110 100644
+--- a/eth/ethconfig/config.go
++++ b/eth/ethconfig/config.go
+@@ -101,6 +101,11 @@ type Config struct {
+ 	// Network ID separates blockchains on the peer-to-peer networking level. When left
+ 	// zero, the chain ID is used as network ID.
+ 	NetworkId uint64
++
++	// Post-quantum consensus signing key (ML-DSA-44) and its password file.
++	// Set from --pq.keyfile / --pq.password only; not part of the TOML config.
++	PQKeyFile      string `toml:"-"`
++	PQPasswordFile string `toml:"-"`
+ 	SyncMode  downloader.SyncMode
+ 	NoPruning bool
+ 
+diff --git a/go.mod b/go.mod
+index 09b1b0e..47f81de 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,6 +1,11 @@
+ module github.com/XinFinOrg/XDPoSChain
+ 
+-go 1.23
++go 1.25.0
++
++// contracts/utils.go seeds math/rand with rand.Seed(total) to pick the
++// checkpoint validator order; Go >= 1.24 makes rand.Seed a no-op unless this
++// is set, which forks the chain at the first V1 checkpoint (block 900).
++godebug randseednop=0
+ 
+ require (
+ 	github.com/VictoriaMetrics/fastcache v1.12.2
+@@ -26,10 +31,10 @@ require (
+ 	github.com/steakknife/bloomfilter v0.0.0-20180922174646-6819c0d2a570
+ 	github.com/stretchr/testify v1.8.4
+ 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
+-	golang.org/x/crypto v0.31.0
+-	golang.org/x/sync v0.10.0
+-	golang.org/x/sys v0.28.0
+-	golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d
++	golang.org/x/crypto v0.54.0
++	golang.org/x/sync v0.22.0
++	golang.org/x/sys v0.47.0
++	golang.org/x/tools v0.47.0
+ 	gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c
+ 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce
+ 	gopkg.in/olebedev/go-duktape.v3 v3.0.0-20200619000410-60c24ae608a6
+@@ -37,6 +42,7 @@ require (
+ 
+ require (
+ 	github.com/btcsuite/btcd/btcec/v2 v2.2.0
++	github.com/cloudflare/circl v1.6.5
+ 	github.com/consensys/gnark-crypto v0.10.0
+ 	github.com/crate-crypto/go-kzg-4844 v1.0.0
+ 	github.com/deckarep/golang-set/v2 v2.7.0
+@@ -59,7 +65,7 @@ require (
+ 	github.com/shirou/gopsutil v3.21.4-0.20210419000835-c7a38de76ee5+incompatible
+ 	github.com/status-im/keycard-go v0.3.3
+ 	github.com/urfave/cli/v2 v2.27.5
+-	golang.org/x/text v0.21.0
++	golang.org/x/text v0.40.0
+ 	google.golang.org/protobuf v1.31.0
+ 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
+ )
+@@ -91,9 +97,9 @@ require (
+ 	github.com/tklauser/go-sysconf v0.3.14 // indirect
+ 	github.com/tklauser/numcpus v0.8.0 // indirect
+ 	github.com/xrash/smetrics v0.0.0-20240521201337-686a1a2994c1 // indirect
+-	golang.org/x/mod v0.17.0 // indirect
+-	golang.org/x/net v0.25.0 // indirect
+-	golang.org/x/term v0.27.0 // indirect
++	golang.org/x/mod v0.37.0 // indirect
++	golang.org/x/net v0.56.0 // indirect
++	golang.org/x/term v0.45.0 // indirect
+ 	gopkg.in/yaml.v2 v2.4.0 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ 	gotest.tools v2.2.0+incompatible // indirect
+diff --git a/go.sum b/go.sum
+index eb5ffad..ef76977 100644
+--- a/go.sum
++++ b/go.sum
+@@ -13,6 +13,8 @@ github.com/cespare/cp v1.1.1/go.mod h1:SOGHArjBr4JWaSDEVpWpo/hNg6RoKrls6Oh40hiwW
+ github.com/cespare/xxhash/v2 v2.2.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+ github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
+ github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
++github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
++github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
+ github.com/consensys/bavard v0.1.13 h1:oLhMLOFGTLdlda/kma4VOJazblc7IM5y5QPd2A/YjhQ=
+ github.com/consensys/bavard v0.1.13/go.mod h1:9ItSMtA/dXMAiL7BG6bqW2m3NdSEObYWoH223nGHukI=
+ github.com/consensys/gnark-crypto v0.10.0 h1:zRh22SR7o4K35SoNqouS9J/TKHTyU2QWaj5ldehyXtA=
+@@ -224,8 +226,11 @@ golang.org/x/crypto v0.0.0-20200820211705-5c72a883971a/go.mod h1:LzIPMQfyMNhhGPh
+ golang.org/x/crypto v0.0.0-20201221181555-eec23a3978ad/go.mod h1:jdWPYTVW3xRLrWPugEBEK3UY2ZEsg3UU495nc5E+M+I=
+ golang.org/x/crypto v0.31.0 h1:ihbySMvVjLAeSH1IbfcRTkD/iNscyz8rGzjF/E5hV6U=
+ golang.org/x/crypto v0.31.0/go.mod h1:kDsLvtWBEx7MV9tJOj9bnXsPbxwJQ6csT/x4KIN4Ssk=
++golang.org/x/crypto v0.54.0 h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=
++golang.org/x/crypto v0.54.0/go.mod h1:KWL8ny2AZdGR2cWmzeHrp2azQPGogOv+HeQaVEXC2dk=
+ golang.org/x/mod v0.17.0 h1:zY54UmvipHiNd+pm+m0x9KhZ9hl1/7QNMyxXbc6ICqA=
+ golang.org/x/mod v0.17.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
++golang.org/x/mod v0.37.0/go.mod h1:m8S8VeM9r4dzDwjrKO0a1sZP3YjeMamRRlD+fmR2Q/0=
+ golang.org/x/net v0.0.0-20180906233101-161cd47e91fd/go.mod h1:mL1N/T3taQHkDXs73rZJwtUhF3w3ftmwwsq0BUmARs4=
+ golang.org/x/net v0.0.0-20190404232315-eb5bcb51f2a3/go.mod h1:t9HGtf8HONx5eT2rtn7q6eTqICYqUVnKs3thJo3Qplg=
+ golang.org/x/net v0.0.0-20190620200207-3b0461eec859/go.mod h1:z5CRVTTTmAJ677TzLLGU+0bjPO0LkuOLi4/5GtJWs/s=
+@@ -235,11 +240,15 @@ golang.org/x/net v0.0.0-20200822124328-c89045814202/go.mod h1:/O7V0waA8r7cgGh81R
+ golang.org/x/net v0.0.0-20210119194325-5f4716e94777/go.mod h1:m0MpNAwzfU5UDzcl9v0D8zg8gWTRqZa9RBIspLL5mdg=
+ golang.org/x/net v0.25.0 h1:d/OCCoBEUq33pjydKrGQhw7IlUPI2Oylr+8qLx49kac=
+ golang.org/x/net v0.25.0/go.mod h1:JkAGAh7GEvH74S6FOH42FLoXpXbE/aqXSrIQjXgsiwM=
++golang.org/x/net v0.56.0 h1:Rw8j/hFzGvJUZwNBXnAtf5sVDVt+65SK2C7IxCxZt5o=
++golang.org/x/net v0.56.0/go.mod h1:D3Ku6r+V6JROoZK144D2XfMHFcMq/0zSfLelVTCFKec=
+ golang.org/x/sync v0.0.0-20180314180146-1d60e4601c6f/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+ golang.org/x/sync v0.0.0-20190423024810-112230192c58/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+ golang.org/x/sync v0.0.0-20210220032951-036812b2e83c/go.mod h1:RxMgew5VJxzue5/jJTE5uejpjVlOe/izrB70Jof72aM=
+ golang.org/x/sync v0.10.0 h1:3NQrjDixjgGwUOCaF8w2+VYHv0Ve/vGYSbdkTa98gmQ=
+ golang.org/x/sync v0.10.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
++golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=
++golang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=
+ golang.org/x/sys v0.0.0-20180909124046-d0be0721c37e/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+ golang.org/x/sys v0.0.0-20190215142949-d0b11bdaac8a/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+ golang.org/x/sys v0.0.0-20190222072716-a9d3bda3a223/go.mod h1:STP8DvDyc/dI5b8T5hshtkjS+E42TnysNCUPdjciGhY=
+@@ -264,22 +273,29 @@ golang.org/x/sys v0.0.0-20220811171246-fbc7d0a398ab/go.mod h1:oPkhp1MJrh7nUepCBc
+ golang.org/x/sys v0.14.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
+ golang.org/x/sys v0.28.0 h1:Fksou7UEQUWlKvIdsqzJmUmCX3cZuD2+P3XyyzwMhlA=
+ golang.org/x/sys v0.28.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
++golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
++golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
+ golang.org/x/term v0.0.0-20201117132131-f5c789dd3221/go.mod h1:Nr5EML6q2oocZ2LXRh80K7BxOlk5/8JxuGnuhpl+muw=
+ golang.org/x/term v0.0.0-20201126162022-7de9c90e9dd1/go.mod h1:bj7SfCRtBDWHUb9snDiAeCFNEtKQo2Wmx5Cou7ajbmo=
+ golang.org/x/term v0.27.0 h1:WP60Sv1nlK1T6SupCHbXzSaN0b9wUmsPoRS9b61A23Q=
+ golang.org/x/term v0.27.0/go.mod h1:iMsnZpn0cago0GOrHO2+Y7u7JPn5AylBrcoWkElMTSM=
++golang.org/x/term v0.45.0/go.mod h1:9aqxs0blBcrm/n0L9QW0aRVD+ktan8ssZromtqJC43w=
+ golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+ golang.org/x/text v0.3.2/go.mod h1:bEr9sfX3Q8Zfm5fL9x+3itogRgK3+ptLWKqgva+5dAk=
+ golang.org/x/text v0.3.3/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+ golang.org/x/text v0.3.5/go.mod h1:5Zoc/QRtKVWzQhOtBMvqHzDpF6irO9z98xDceosuGiQ=
+ golang.org/x/text v0.21.0 h1:zyQAAkrwaneQ066sspRyJaG9VNi/YJ1NfzcGB3hZ/qo=
+ golang.org/x/text v0.21.0/go.mod h1:4IBbMaMmOPCJ8SecivzSH54+73PCFmPWxNTLm+vZkEQ=
++golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
++golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=
+ golang.org/x/time v0.0.0-20201208040808-7e3f01d25324/go.mod h1:tRJNPiyCQ0inRvYxbN9jk5I+vvW/OXSQhTDSoE431IQ=
+ golang.org/x/time v0.0.0-20210220033141-f8bda1e9f3ba/go.mod h1:tRJNPiyCQ0inRvYxbN9jk5I+vvW/OXSQhTDSoE431IQ=
+ golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
+ golang.org/x/tools v0.0.0-20191125144606-a911d9008d1f/go.mod h1:b+2E5dAYhXwXZwtnZ6UAqBI28+e2cm9otk0dWdXHAEo=
+ golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d h1:vU5i/LfpvrRCpgM/VPfJLg5KjxD3E+hfT1SH+d9zLwg=
+ golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d/go.mod h1:aiJjzUbINMkxbQROHiO6hDPo2LHcIPhhQsa9DLh0yGk=
++golang.org/x/tools v0.47.0 h1:7Kn5x/d1svx/PzryTsqeoZN4TZwqeH5pGWjefhLi/1Q=
++golang.org/x/tools v0.47.0/go.mod h1:dFHnyTvFWY212G+h7ZY4Vsp/K3U4/7W9TyVaAul8uCA=
+ golang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+ golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
+ golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1 h1:go1bK/D/BFZV2I8cIQd1NKEZ+0owSTG1fDTci4IqFcE=
+diff --git a/params/config.go b/params/config.go
+index 957cd0f..be6a08a 100644
+--- a/params/config.go
++++ b/params/config.go
+@@ -423,6 +423,9 @@ type ChainConfig struct {
+ 	Eip1559Block    *big.Int `json:"eip1559Block,omitempty"`
+ 	CancunBlock     *big.Int `json:"cancunBlock,omitempty"`
+ 
++	// XDC fork blocks set by the genesis (see config_xdcforks.go).
++	XDCForks
++
+ 	// Various consensus engines
+ 	Ethash *EthashConfig `json:"ethash,omitempty"`
+ 	Clique *CliqueConfig `json:"clique,omitempty"`
+@@ -458,6 +461,12 @@ type XDPoSConfig struct {
+ 	FoudationWalletAddr common.Address `json:"foudationWalletAddr"` // Foundation Address Wallet
+ 	SkipV1Validation    bool           //Skip Block Validation for testing purpose, V1 consensus only
+ 	V2                  *V2            `json:"v2"`
++
++	// PQConsensusBlock activates post-quantum (ML-DSA-44) consensus signatures.
++	// It must be a gap block. Every vote, timeout, QC and TC whose GapNumber is
++	// at or past it is signed with ML-DSA keys from the PQ key registry instead
++	// of ECDSA; so is the epoch the gap block's snapshot feeds. Nil disables it.
++	PQConsensusBlock *big.Int `json:"pqConsensusBlock,omitempty"`
+ }
+ 
+ type V2 struct {
+@@ -522,6 +531,10 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
+ 		log.Warn("[XDPoSConfigEqual] SkipV1Validation mismatch", "a.SkipV1Validation", a.SkipV1Validation, "b.SkipV1Validation", b.SkipV1Validation)
+ 		return false
+ 	}
++	if !bigEqualNil(a.PQConsensusBlock, b.PQConsensusBlock) {
++		log.Warn("[XDPoSConfigEqual] PQConsensusBlock mismatch", "a.PQConsensusBlock", a.PQConsensusBlock, "b.PQConsensusBlock", b.PQConsensusBlock)
++		return false
++	}
+ 	return V2Equal(a.V2, b.V2)
+ }
+ 
+diff --git a/params/config_xdcforks.go b/params/config_xdcforks.go
+new file mode 100644
+index 0000000..36b6f72
+--- /dev/null
++++ b/params/config_xdcforks.go
+@@ -0,0 +1,165 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package params
++
++import (
++	"fmt"
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++)
++
++// XDCForks holds the XDC-specific fork blocks that current XDPoSChain reads
++// from the genesis "config" object. This client otherwise takes them from the
++// compiled-in tables in common/constants.*.go, chosen by chain id; any chain id
++// it does not know gets the MAINNET table, so a private network whose genesis
++// sets e.g. tipSigningBlock = 450 diverges from current clients at block 450.
++// The JSON names match current XDPoSChain so one genesis file serves both.
++type XDCForks struct {
++	TIP2019Block                *big.Int `json:"tip2019Block,omitempty"`
++	TIPSigningBlock             *big.Int `json:"tipSigningBlock,omitempty"`
++	TIPRandomizeBlock           *big.Int `json:"tipRandomizeBlock,omitempty"`
++	TIPIncreaseMasternodesBlock *big.Int `json:"tipIncreaseMasternodesBlock,omitempty"`
++	DenylistBlock               *big.Int `json:"denylistBlock,omitempty"`
++	TIPNoHalvingMNRewardBlock   *big.Int `json:"tipNoHalvingMNRewardBlock,omitempty"`
++	TIPXDCXBlock                *big.Int `json:"tipXDCXBlock,omitempty"`
++	TIPXDCXLendingBlock         *big.Int `json:"tipXDCXLendingBlock,omitempty"`
++	TIPXDCXCancellationFeeBlock *big.Int `json:"tipXDCXCancellationFeeBlock,omitempty"`
++	TIPTRC21FeeBlock            *big.Int `json:"tipTRC21FeeBlock,omitempty"`
++	Gas50xBlock                 *big.Int `json:"gas50xBlock,omitempty"`
++	TIPXDCXMinerDisableBlock    *big.Int `json:"tipXDCXMinerDisableBlock,omitempty"`
++	TIPXDCXReceiverDisableBlock *big.Int `json:"tipXDCXReceiverDisableBlock,omitempty"`
++
++	TRC21IssuerSMC         *common.Address `json:"trc21IssuerSMC,omitempty"`
++	XDCXListingSMC         *common.Address `json:"xdcxListingSMC,omitempty"`
++	RelayerRegistrationSMC *common.Address `json:"relayerRegistrationSMC,omitempty"`
++	LendingRegistrationSMC *common.Address `json:"lendingRegistrationSMC,omitempty"`
++
++	// Forks of current XDPoSChain this client does not implement. They are
++	// read only so that a genesis enabling one is refused instead of silently
++	// forking off at that block.
++	Gas2500xBlock              *big.Int `json:"gas2500xBlock,omitempty"`
++	DynamicGasLimitBlock       *big.Int `json:"dynamicGasLimitBlock,omitempty"`
++	TIPFixedRewardBlock        *big.Int `json:"tipFixedRewardBlock,omitempty"`
++	TIPUpgradeRewardBlock      *big.Int `json:"tipUpgradeRewardBlock,omitempty"`
++	TIPUpgradePenaltyBlock     *big.Int `json:"tipUpgradePenaltyBlock,omitempty"`
++	TIPEpochHalvingBlock       *big.Int `json:"tipEpochHalvingBlock,omitempty"`
++	TIPProportionalRewardBlock *big.Int `json:"tipProportionalRewardBlock,omitempty"`
++	PragueBlock                *big.Int `json:"pragueBlock,omitempty"`
++	OsakaBlock                 *big.Int `json:"osakaBlock,omitempty"`
++	AmsterdamBlock             *big.Int `json:"amsterdamBlock,omitempty"`
++}
++
++// unsupportedForkDisabled is the height from which a fork this client lacks
++// counts as "never" (devnet genesis files park unused forks at 999999999).
++var unsupportedForkDisabled = big.NewInt(999_999_999)
++
++// HasXDCForks reports whether the genesis set any XDC fork block itself.
++func (c *ChainConfig) HasXDCForks() bool {
++	f := c.XDCForks
++	for _, b := range []*big.Int{f.TIP2019Block, f.TIPSigningBlock, f.TIPRandomizeBlock, f.TIPIncreaseMasternodesBlock,
++		f.DenylistBlock, f.TIPNoHalvingMNRewardBlock, f.TIPXDCXBlock, f.TIPXDCXLendingBlock, f.TIPXDCXCancellationFeeBlock,
++		f.TIPTRC21FeeBlock, f.Gas50xBlock, f.TIPXDCXMinerDisableBlock, f.TIPXDCXReceiverDisableBlock} {
++		if b != nil {
++			return true
++		}
++	}
++	return false
++}
++
++// CheckXDCForksSupported refuses a genesis that enables a fork this client
++// does not implement.
++func (c *ChainConfig) CheckXDCForksSupported() error {
++	f := c.XDCForks
++	for _, u := range []struct {
++		name string
++		b    *big.Int
++	}{
++		{"gas2500xBlock", f.Gas2500xBlock}, {"dynamicGasLimitBlock", f.DynamicGasLimitBlock},
++		{"tipFixedRewardBlock", f.TIPFixedRewardBlock}, {"tipUpgradeRewardBlock", f.TIPUpgradeRewardBlock},
++		{"tipUpgradePenaltyBlock", f.TIPUpgradePenaltyBlock}, {"tipEpochHalvingBlock", f.TIPEpochHalvingBlock},
++		{"tipProportionalRewardBlock", f.TIPProportionalRewardBlock}, {"pragueBlock", f.PragueBlock},
++		{"osakaBlock", f.OsakaBlock}, {"amsterdamBlock", f.AmsterdamBlock},
++	} {
++		if u.b != nil && u.b.Cmp(unsupportedForkDisabled) < 0 {
++			return fmt.Errorf("genesis enables %s at block %v, which this client does not implement", u.name, u.b)
++		}
++	}
++	return nil
++}
++
++// ApplyXDCForks overwrites the fork constants in package common with the ones
++// the genesis config sets. Call it after common.CopyConstants. Fields left out
++// of the genesis keep their table value. The Ethereum forks the ChainConfig
++// already carries (berlin ... cancun) are copied too, because parts of this
++// client read the common.* copies directly.
++func (c *ChainConfig) ApplyXDCForks() error {
++	if c == nil {
++		return nil
++	}
++	if err := c.CheckXDCForksSupported(); err != nil {
++		return err
++	}
++	f := c.XDCForks
++	set := func(dst **big.Int, src *big.Int) {
++		if src != nil {
++			*dst = new(big.Int).Set(src)
++		}
++	}
++	set(&common.TIP2019Block, f.TIP2019Block)
++	set(&common.TIPSigning, f.TIPSigningBlock)
++	set(&common.TIPRandomize, f.TIPRandomizeBlock)
++	set(&common.TIPIncreaseMasternodes, f.TIPIncreaseMasternodesBlock)
++	set(&common.TIPNoHalvingMNReward, f.TIPNoHalvingMNRewardBlock)
++	set(&common.TIPXDCX, f.TIPXDCXBlock)
++	set(&common.TIPXDCXLending, f.TIPXDCXLendingBlock)
++	set(&common.TIPXDCXCancellationFee, f.TIPXDCXCancellationFeeBlock)
++	set(&common.TIPTRC21Fee, f.TIPTRC21FeeBlock)
++	set(&common.BlockNumberGas50x, f.Gas50xBlock)
++	set(&common.TIPXDCXMinerDisable, f.TIPXDCXMinerDisableBlock)
++	set(&common.TIPXDCXReceiverDisable, f.TIPXDCXReceiverDisableBlock)
++	if f.DenylistBlock != nil {
++		if !f.DenylistBlock.IsUint64() {
++			return fmt.Errorf("denylistBlock %v out of range", f.DenylistBlock)
++		}
++		common.BlackListHFNumber = f.DenylistBlock.Uint64()
++	}
++	if c.HasXDCForks() {
++		// Ethereum forks: the genesis value is authoritative. Without this
++		// IsBerlin etc. would still OR in the table value, and code reading
++		// common.BerlinBlock directly would use the mainnet height.
++		for _, p := range []struct {
++			dst **big.Int
++			src *big.Int
++		}{
++			{&common.BerlinBlock, c.BerlinBlock}, {&common.LondonBlock, c.LondonBlock},
++			{&common.MergeBlock, c.MergeBlock}, {&common.ShanghaiBlock, c.ShanghaiBlock},
++			{&common.Eip1559Block, c.Eip1559Block}, {&common.CancunBlock, c.CancunBlock},
++		} {
++			if p.src != nil {
++				*p.dst = new(big.Int).Set(p.src)
++			} else {
++				*p.dst = new(big.Int).Set(unsupportedForkDisabled)
++			}
++		}
++	}
++	if f.TRC21IssuerSMC != nil {
++		common.TRC21IssuerSMC = *f.TRC21IssuerSMC
++	}
++	if f.XDCXListingSMC != nil {
++		common.XDCXListingSMC = *f.XDCXListingSMC
++	}
++	if f.RelayerRegistrationSMC != nil {
++		common.RelayerRegistrationSMC = *f.RelayerRegistrationSMC
++	}
++	if f.LendingRegistrationSMC != nil {
++		common.LendingRegistrationSMC = *f.LendingRegistrationSMC
++	}
++	return nil
++}
+diff --git a/params/config_xdpos_gap.go b/params/config_xdpos_gap.go
+new file mode 100644
+index 0000000..a6814a5
+--- /dev/null
++++ b/params/config_xdpos_gap.go
+@@ -0,0 +1,29 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package params
++
++// IsGapBlock reports whether number is a gap block: the block Gap blocks
++// before an epoch switch, where the next epoch's masternode snapshot is taken.
++// Same rule as current XDPoSChain's IsGapBlock (number % Epoch == Epoch-Gap).
++func (c *XDPoSConfig) IsGapBlock(number uint64) bool {
++	return c != nil && c.Epoch > 0 && c.Gap < c.Epoch && number%c.Epoch == c.Epoch-c.Gap
++}
++
++// GapBlockNumber returns the gap block whose snapshot serves the epoch that
++// contains number (0 for the first epochs). Same rule as current XDPoSChain.
++func (c *XDPoSConfig) GapBlockNumber(number uint64) (uint64, bool) {
++	if c == nil || c.Epoch == 0 || c.Gap >= c.Epoch {
++		return 0, false
++	}
++	epochStart := number - number%c.Epoch
++	if epochStart > c.Gap {
++		return epochStart - c.Gap, true
++	}
++	return 0, true
++}
+diff --git a/params/config_xdpos_pq.go b/params/config_xdpos_pq.go
+new file mode 100644
+index 0000000..4c8cbbb
+--- /dev/null
++++ b/params/config_xdpos_pq.go
+@@ -0,0 +1,83 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package params
++
++import (
++	"errors"
++	"fmt"
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++)
++
++// PQKeyRegistryAddress is the system contract masternodes register their
++// ML-DSA public keys in. Its code is placed in state PQRegistryLeadEpochs
++// epochs before PQConsensusBlock (or by genesis alloc).
++//
++// 0x5051 is "PQ" in ASCII, well clear of XDC's system addresses (0x01, 0x11,
++// 0x68, 0x88-0x9a) and the precompiles. Neither 0x90 (RandomizeSMC) nor 0x92
++// (TradingStateAddr: XDCx reads txs to it as trading-state roots, which halted
++// devnet 20199 at the first registration) is usable; see
++// TestPQRegistryAddressIsFree.
++var PQKeyRegistryAddress = common.HexToAddress("0x0000000000000000000000000000000000005051")
++
++// PQRegistryLeadEpochs is how many epochs ahead of PQConsensusBlock the
++// registry is deployed, so masternodes have time to register.
++const PQRegistryLeadEpochs = 2
++
++var ErrInvalidPQConsensusBlock = errors.New("invalid XDPoS.PQConsensusBlock")
++
++// CheckPQConsensusBlock validates the post-quantum fork height: it must be a
++// gap block strictly after the V2 switch. A gap block is where the masternode
++// snapshot (and with it the PQ key set) of the next epoch is taken, so it is
++// the only height at which the whole next epoch can switch scheme at once.
++func (c *XDPoSConfig) CheckPQConsensusBlock() error {
++	if c == nil || c.PQConsensusBlock == nil {
++		return nil
++	}
++	if !c.PQConsensusBlock.IsUint64() || c.PQConsensusBlock.Sign() <= 0 {
++		return fmt.Errorf("%w: %v is not a positive block number", ErrInvalidPQConsensusBlock, c.PQConsensusBlock)
++	}
++	n := c.PQConsensusBlock.Uint64()
++	if !c.IsGapBlock(n) {
++		return fmt.Errorf("%w: %d is not a gap block (want number %% Epoch == Epoch-Gap = %d)", ErrInvalidPQConsensusBlock, n, c.Epoch-c.Gap)
++	}
++	if c.V2 != nil && c.V2.SwitchBlock != nil && n <= c.V2.SwitchBlock.Uint64() {
++		return fmt.Errorf("%w: %d is not after the V2 switch block %v", ErrInvalidPQConsensusBlock, n, c.V2.SwitchBlock)
++	}
++	return nil
++}
++
++// IsPQGap reports whether consensus messages that name gapNumber, and the
++// snapshot taken at gapNumber, use post-quantum signatures.
++func (c *XDPoSConfig) IsPQGap(gapNumber uint64) bool {
++	return c != nil && c.PQConsensusBlock != nil && c.PQConsensusBlock.IsUint64() &&
++		c.PQConsensusBlock.Sign() > 0 && gapNumber >= c.PQConsensusBlock.Uint64()
++}
++
++// PQRegistryBlock is the block in whose Finalize the registry code is placed.
++// It is PQRegistryLeadEpochs epochs before the fork, but never before block 1.
++func (c *XDPoSConfig) PQRegistryBlock() (uint64, bool) {
++	if c == nil || c.PQConsensusBlock == nil || !c.PQConsensusBlock.IsUint64() || c.PQConsensusBlock.Sign() <= 0 {
++		return 0, false
++	}
++	n := c.PQConsensusBlock.Uint64()
++	lead := PQRegistryLeadEpochs * c.Epoch
++	if n <= lead {
++		return 1, true
++	}
++	return n - lead, true
++}
++
++func bigEqualNil(a, b *big.Int) bool {
++	if a == nil || b == nil {
++		return a == b
++	}
++	return a.Cmp(b) == 0
++}
+diff --git a/params/config_xdpos_pq_test.go b/params/config_xdpos_pq_test.go
+new file mode 100644
+index 0000000..8159d4d
+--- /dev/null
++++ b/params/config_xdpos_pq_test.go
+@@ -0,0 +1,64 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package params
++
++import (
++	"encoding/json"
++	"errors"
++	"math/big"
++	"testing"
++)
++
++func TestCheckPQConsensusBlock(t *testing.T) {
++	base := func(pq int64) *XDPoSConfig {
++		c := &XDPoSConfig{Epoch: 900, Gap: 450, V2: &V2{SwitchBlock: big.NewInt(900)}}
++		if pq >= 0 {
++			c.PQConsensusBlock = big.NewInt(pq)
++		}
++		return c
++	}
++	cases := []struct {
++		pq int64
++		ok bool
++	}{
++		{-1, true},   // unset
++		{1350, true}, // gap block after the switch
++		{2250, true},
++		{1351, false}, // not a gap block
++		{1800, false}, // epoch switch, not gap
++		{450, false},  // gap block, but before the V2 switch
++		{0, false},
++	}
++	for _, c := range cases {
++		err := base(c.pq).CheckPQConsensusBlock()
++		if c.ok != (err == nil) {
++			t.Errorf("PQConsensusBlock %d: err %v, want ok=%v", c.pq, err, c.ok)
++		}
++		if err != nil && !errors.Is(err, ErrInvalidPQConsensusBlock) {
++			t.Errorf("PQConsensusBlock %d: wrong error %v", c.pq, err)
++		}
++	}
++}
++
++func TestPQConsensusBlockJSONAndEquality(t *testing.T) {
++	var c XDPoSConfig
++	if err := json.Unmarshal([]byte(`{"epoch":900,"gap":450,"pqConsensusBlock":1350}`), &c); err != nil {
++		t.Fatal(err)
++	}
++	if c.PQConsensusBlock == nil || c.PQConsensusBlock.Uint64() != 1350 {
++		t.Fatalf("not decoded: %v", c.PQConsensusBlock)
++	}
++	clone := c.Clone()
++	clone.PQConsensusBlock.SetUint64(2250)
++	if c.PQConsensusBlock.Uint64() != 1350 {
++		t.Fatal("Clone shares the PQConsensusBlock pointer")
++	}
++	if XDPoSConfigEqual(&c, clone) {
++		t.Fatal("configs with different PQConsensusBlock compare equal")
++	}
++	clone.PQConsensusBlock.SetUint64(1350)
++	if !XDPoSConfigEqual(&c, clone) {
++		t.Fatal("equal configs compare unequal")
++	}
++}

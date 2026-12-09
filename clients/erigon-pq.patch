@@ -1,0 +1,2048 @@
+# base: 81fd8a22f1381bf4ea7b130707a7d3f1a60baf3d Merge pull request #366 from XDCIndia/fix/62-erigon-v1-m2-cosigned-twin-head-adoption
+# apply: check out the base commit above, then: git apply erigon-pq.patch
+diff --git a/consensus/xdpos/bft_engine.go b/consensus/xdpos/bft_engine.go
+index 4f0cb67..a87278c 100644
+--- a/consensus/xdpos/bft_engine.go
++++ b/consensus/xdpos/bft_engine.go
+@@ -80,6 +80,7 @@ func (c *XDPoS) HandleVote(vote *ethproto.BFTVote) error {
+ 		},
+ 		Signature: xdpostypes.Signature(vote.Signature),
+ 		GapNumber: vote.GapNumber,
++		PQSigner:  vote.PQSigner,
+ 	}
+ 
+ 	log.Trace("[BFT] HandleVote dispatched to V2 engine",
+@@ -108,6 +109,7 @@ func (c *XDPoS) HandleTimeout(timeout *ethproto.BFTTimeout) error {
+ 		Round:     xdpostypes.Round(timeout.Round),
+ 		Signature: xdpostypes.Signature(timeout.Signature),
+ 		GapNumber: timeout.GapNumber,
++		PQSigner:  timeout.PQSigner,
+ 	}
+ 
+ 	log.Trace("[BFT] HandleTimeout dispatched to V2 engine",
+@@ -222,6 +224,7 @@ func NewBFTBroadcastFn(handler *ethproto.BFTHandler) func(msg interface{}) {
+ 				ProposedBlockNumber: m.ProposedBlockInfo.Number,
+ 				GapNumber:           m.GapNumber,
+ 				Signature:           []byte(m.Signature),
++				PQSigner:            m.PQSigner,
+ 			}
+ 			if err := handler.BroadcastVote(wire); err != nil {
+ 				log.Warn("[BFT] BroadcastVote failed", "round", wire.Round, "err", err)
+@@ -234,6 +237,7 @@ func NewBFTBroadcastFn(handler *ethproto.BFTHandler) func(msg interface{}) {
+ 				Round:     uint64(m.Round),
+ 				GapNumber: m.GapNumber,
+ 				Signature: []byte(m.Signature),
++				PQSigner:  m.PQSigner,
+ 			}
+ 			if err := handler.BroadcastTimeout(wire); err != nil {
+ 				log.Warn("[BFT] BroadcastTimeout failed", "round", wire.Round, "err", err)
+diff --git a/consensus/xdpos/engines/engine_v2/epoch_switch.go b/consensus/xdpos/engines/engine_v2/epoch_switch.go
+index b307d78..22be47e 100644
+--- a/consensus/xdpos/engines/engine_v2/epoch_switch.go
++++ b/consensus/xdpos/engines/engine_v2/epoch_switch.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/erigontech/erigon/common/log/v3"
+ 	"github.com/erigontech/erigon/consensus/xdpos/types"
+ 	"github.com/erigontech/erigon/consensus/xdpos/utils"
++	"github.com/erigontech/erigon/crypto/pqsig"
+ 	"github.com/erigontech/erigon/db/kv"
+ 	"github.com/erigontech/erigon/execution/chain"
+ 	"github.com/erigontech/erigon/execution/protocol/rules"
+@@ -44,7 +45,12 @@ type XDPoS_v2 struct {
+ 	// Caches for epoch switch information
+ 	epochSwitches        *lru.Cache[common.Hash, *types.EpochSwitchInfo]
+ 	round2epochBlockInfo *lru.Cache[types.Round, *types.BlockInfo]
+-	snapshots            *lru.Cache[common.Hash, *SnapshotV2] // V2 gap-block snapshots (#65)
++	snapshots            *lru.Cache[common.Hash, *SnapshotV2]                         // V2 gap-block snapshots (#65)
++	pqPubKeys            *lru.Cache[common.Hash, map[common.Address]*pqsig.PublicKey] // parsed PQ keys per gap snapshot hash
++
++	// Post-quantum signing key (ML-DSA-44), see pq.go.
++	pqMu  sync.RWMutex
++	pqKey *pqsig.PrivateKey
+ 
+ 	// BFT state (protected by lock)
+ 	currentRound       types.Round
+@@ -230,9 +236,18 @@ func NewXDPoS_v2WithDB(config *chain.XDPoSConfig, db kv.RwDB) (*XDPoS_v2, error)
+ 		return nil, fmt.Errorf("failed to create snapshots cache: %w", err)
+ 	}
+ 
++	pqPubKeys, err := lru.New[common.Hash, map[common.Address]*pqsig.PublicKey](128)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create PQ key cache: %w", err)
++	}
++	if err := config.CheckPQConsensusBlock(); err != nil {
++		return nil, err
++	}
++
+ 	return &XDPoS_v2{
+ 		config:               config,
+ 		db:                   db,
++		pqPubKeys:            pqPubKeys,
+ 		epochSwitches:        epochSwitches,
+ 		round2epochBlockInfo: round2epochBlockInfo,
+ 		snapshots:            snapshots,
+diff --git a/consensus/xdpos/engines/engine_v2/handlers.go b/consensus/xdpos/engines/engine_v2/handlers.go
+index d16e3d0..de5be99 100644
+--- a/consensus/xdpos/engines/engine_v2/handlers.go
++++ b/consensus/xdpos/engines/engine_v2/handlers.go
+@@ -8,6 +8,7 @@ package engine_v2
+ 
+ import (
+ 	"fmt"
++	"github.com/erigontech/erigon/crypto/pqsig"
+ 	"math/big"
+ 	"sync"
+ 
+@@ -211,7 +212,8 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain rules.ChainHeaderReader, vote *types.
+ 		GapNumber:         vote.GapNumber,
+ 	})
+ 
+-	verified, signer, err := VerifyMsgSignature(sigHash, vote.Signature, masternodes)
++	_ = sigHash
++	verified, signer, err := x.verifyVoteSignature(chain, vote, masternodes)
+ 	if err != nil {
+ 		log.Warn("[VerifyVoteMessage] Signature verification error",
+ 			"blockNum", vote.ProposedBlockInfo.Number,
+@@ -332,6 +334,24 @@ func (x *XDPoS_v2) onVoteThresholdReached(chain rules.ChainHeaderReader, blockIn
+ 		Signatures:        sigs,
+ 		GapNumber:         gapNumber,
+ 	}
++	if x.isPQGap(gapNumber) {
++		// Post-quantum QC: one verified signature per masternode, in
++		// masternode-index order, plus the signer bitmap.
++		mns, err := x.qcMasternodes(chain, blockInfo)
++		if err != nil {
++			return fmt.Errorf("PQ QC: masternodes for round %d: %w", blockInfo.Round, err)
++		}
++		items := make([]pqSigned, 0, len(votes))
++		for _, v := range votes {
++			items = append(items, pqSigned{signer: v.GetSigner(), sig: v.Signature})
++		}
++		hash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: blockInfo, GapNumber: gapNumber})
++		qc.Signers, qc.Signatures = x.buildPQCert(chain, hash, pqsig.KindVote, gapNumber, items, mns)
++		if !certQuorumReached(len(qc.Signatures), len(mns), x.getCertThreshold(uint64(blockInfo.Round))) {
++			log.Warn("[onVoteThresholdReached] not enough valid PQ votes for a QC", "round", blockInfo.Round, "valid", len(qc.Signatures), "masternodes", len(mns))
++			return nil
++		}
++	}
+ 
+ 	// (#137) Track QC formation
+ 	metricQCBuilt.Inc()
+@@ -376,7 +396,8 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain rules.ChainHeaderReader, timeout *
+ 		GapNumber: timeout.GapNumber,
+ 	})
+ 
+-	verified, signer, err := VerifyMsgSignature(sigHash, timeout.Signature, masternodes)
++	_ = sigHash
++	verified, signer, err := x.verifyTimeoutSignature(chain, timeout, masternodes)
+ 	if err != nil {
+ 		log.Warn("[VerifyTimeoutMessage] Signature verification error",
+ 			"round", timeout.Round,
+@@ -501,6 +522,22 @@ func (x *XDPoS_v2) onTimeoutThresholdReached(chain rules.ChainHeaderReader, roun
+ 		Signatures: sigs,
+ 		GapNumber:  gapNumber,
+ 	}
++	if x.isPQGap(gapNumber) {
++		mns, err := x.tcMasternodes(chain, gapNumber)
++		if err != nil {
++			return fmt.Errorf("PQ TC: masternodes for gap %d: %w", gapNumber, err)
++		}
++		items := make([]pqSigned, 0, len(timeouts))
++		for _, t := range timeouts {
++			items = append(items, pqSigned{signer: t.GetSigner(), sig: t.Signature})
++		}
++		hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: round, GapNumber: gapNumber})
++		tc.Signers, tc.Signatures = x.buildPQCert(chain, hash, pqsig.KindTimeout, gapNumber, items, mns)
++		if !certQuorumReached(len(tc.Signatures), len(mns), x.getCertThreshold(uint64(round))) {
++			log.Warn("[onTimeoutThresholdReached] not enough valid PQ timeouts for a TC", "round", round, "valid", len(tc.Signatures), "masternodes", len(mns))
++			return nil
++		}
++	}
+ 
+ 	x.lock.Lock()
+ 	defer x.lock.Unlock()
+diff --git a/consensus/xdpos/engines/engine_v2/mining.go b/consensus/xdpos/engines/engine_v2/mining.go
+index c2e999a..e31e75f 100644
+--- a/consensus/xdpos/engines/engine_v2/mining.go
++++ b/consensus/xdpos/engines/engine_v2/mining.go
+@@ -483,6 +483,21 @@ func (x *XDPoS_v2) calcMasternodes(chain rules.ChainHeaderReader, blockNum *big.
+ 	// For checkpoint-sync seeded snapshots the comeback pool is preserved.
+ 	candidates := snap.CandidatePool()
+ 
++	// Post-quantum epoch: a candidate without a registered, PoP-checked ML-DSA
++	// key cannot sign votes, so it cannot be a masternode.
++	if x.isPQGap(snap.Number) {
++		if !snap.PQSeeded {
++			if parents != nil {
++				return nil, nil, nil, fmt.Errorf("%w (gap %d: PQ keys)", ErrSnapshotMissingBulkSync, snap.Number)
++			}
++			return nil, nil, nil, fmt.Errorf("%w (gap %d)", errPQKeysNotSeeded, snap.Number)
++		}
++		if eligible := filterPQEligible(candidates, snap.PQKeys); len(eligible) < len(candidates) {
++			log.Warn("[calcMasternodes] dropping candidates without a PQ key", "gap", snap.Number, "candidates", len(candidates), "eligible", len(eligible))
++			candidates = eligible
++		}
++	}
++
+ 	log.Debug("[calcMasternodes] snapshot loaded",
+ 		"blockNum", blockNum.Uint64(), "round", round,
+ 		"candidates", len(candidates), "active", len(snap.NextEpochCandidates),
+diff --git a/consensus/xdpos/engines/engine_v2/pq.go b/consensus/xdpos/engines/engine_v2/pq.go
+new file mode 100755
+index 0000000..62cea96
+--- /dev/null
++++ b/consensus/xdpos/engines/engine_v2/pq.go
+@@ -0,0 +1,354 @@
++package engine_v2
++
++// Post-quantum (ML-DSA-44) consensus signatures, ported from XDPoSChain-pq /
++// geth-XDC pq-port.
++//
++// Every vote, timeout, QC and TC whose GapNumber is at or past
++// XDPoS.PQConsensusBlock is ML-DSA; earlier ones stay ECDSA. ML-DSA has no key
++// recovery, so a PQ vote/timeout names its signer (PQSigner) and a PQ QC/TC
++// carries a signer bitmap over the epoch masternode list.
++//
++// Keys: the gap-block snapshot holds the keys read from the PQ key registry in
++// the gap block's state (seeded in XDPoS.Finalize, PQSeeded=true). In erigon's
++// staged sync, headers are verified before their gap block is executed while
++// catching up; then the keys are not known yet and PQ certificate checks are
++// deferred (errPQKeysNotSeeded, logged). Once the snapshot is seeded every check
++// is strict and fails closed.
++
++import (
++	"errors"
++	"fmt"
++	"runtime"
++	"sort"
++	"sync/atomic"
++
++	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/hexutil"
++	"github.com/erigontech/erigon/common/log/v3"
++	"github.com/erigontech/erigon/consensus/xdpos/types"
++	"github.com/erigontech/erigon/crypto/pqsig"
++	"github.com/erigontech/erigon/execution/protocol/rules"
++	"golang.org/x/sync/errgroup"
++)
++
++var (
++	errNoPQKey           = errors.New("post-quantum consensus is active but no PQ key is loaded (start the node with --pq.keyfile)")
++	errPQSignerMissing   = errors.New("post-quantum message without a signer")
++	errPQSignerNoKey     = errors.New("signer has no registered post-quantum key in the gap snapshot")
++	errPQBadSignature    = errors.New("invalid post-quantum signature")
++	errPQFieldInECDSAMsg = errors.New("post-quantum field set on a pre-fork (ECDSA) message")
++	errPQCertShape       = errors.New("post-quantum certificate: signer bitmap does not match the signatures")
++	errPQDowngrade       = errors.New("pre-fork (ECDSA) certificate for a post-quantum epoch")
++	// errPQKeysNotSeeded: the gap snapshot was not built from the gap block's
++	// state yet (bulk sync), so the registered keys are unknown.
++	errPQKeysNotSeeded = errors.New("post-quantum keys of the gap snapshot not seeded from state yet")
++)
++
++// ErrPQCheckDeferred is returned by the header-QC path when the PQ keys of the
++// gap snapshot are not seeded yet. Callers that verify headers must re-check
++// the QC later (xdpos.go re-verifies it in Finalize); message handlers keep the
++// old behaviour and treat it as a pass.
++var ErrPQCheckDeferred = fmt.Errorf("post-quantum QC check deferred: %w", errPQKeysNotSeeded)
++
++// IsQCCheckDeferrable reports whether a QC verification error only means the
++// data needed to check it (gap header / gap snapshot / PQ keys) is not stored
++// yet during header sync, as opposed to a QC that is actually invalid.
++func IsQCCheckDeferrable(err error) bool {
++	return err != nil && (errors.Is(err, ErrPQCheckDeferred) || errors.Is(err, errPQKeysNotSeeded) || IsBulkSyncError(err))
++}
++
++// pqDeferred counts PQ certificate checks deferred during bulk sync.
++var pqDeferred atomic.Uint64
++
++type pqSigned struct {
++	signer common.Address
++	sig    types.Signature
++}
++
++func (x *XDPoS_v2) isPQGap(gapNumber uint64) bool { return x.config.IsPQGap(gapNumber) }
++
++func (x *XDPoS_v2) pqContext(kind string) []byte {
++	return pqsig.ConsensusContext(kind, x.config.ChainID)
++}
++
++// AuthorizePQ loads the ML-DSA key this node signs PQ votes and timeouts with.
++func (x *XDPoS_v2) AuthorizePQ(key *pqsig.PrivateKey) {
++	x.pqMu.Lock()
++	x.pqKey = key
++	x.pqMu.Unlock()
++}
++
++// signPQ signs hash for a consensus message of kind and returns the signer
++// address the message must carry.
++func (x *XDPoS_v2) signPQ(hash common.Hash, kind string) (types.Signature, common.Address, error) {
++	x.pqMu.RLock()
++	key := x.pqKey
++	x.pqMu.RUnlock()
++	if key == nil {
++		return nil, common.Address{}, errNoPQKey
++	}
++	signer := x.GetV2Signer()
++	sig, err := key.Sign(hash[:], x.pqContext(kind))
++	if err != nil {
++		return nil, common.Address{}, err
++	}
++	return sig, signer, nil
++}
++
++// pqKeysAt returns the parsed PQ public keys of the gap snapshot at gapNumber.
++func (x *XDPoS_v2) pqKeysAt(chain rules.ChainHeaderReader, gapNumber uint64) (map[common.Address]*pqsig.PublicKey, error) {
++	snap, err := x.getSnapshot(chain, gapNumber, true, nil)
++	if err != nil {
++		return nil, fmt.Errorf("loading gap snapshot %d for PQ keys: %w", gapNumber, err)
++	}
++	if !snap.PQSeeded {
++		return nil, fmt.Errorf("%w (gap %d)", errPQKeysNotSeeded, gapNumber)
++	}
++	if keys, ok := x.pqPubKeys.Get(snap.Hash); ok {
++		return keys, nil
++	}
++	keys := make(map[common.Address]*pqsig.PublicKey, len(snap.PQKeys))
++	for addr, raw := range snap.PQKeys {
++		pk, err := pqsig.ParsePublicKey(raw)
++		if err != nil {
++			return nil, fmt.Errorf("snapshot %d holds a malformed PQ key for %s: %w", snap.Number, addr.Hex(), err)
++		}
++		keys[addr] = pk
++	}
++	x.pqPubKeys.Add(snap.Hash, keys)
++	return keys, nil
++}
++
++// deferPQ reports whether a PQ check failure is only "keys not seeded yet" and
++// logs the deferral.
++func deferPQ(err error, what string, round types.Round, gap uint64) bool {
++	if !errors.Is(err, errPQKeysNotSeeded) {
++		return false
++	}
++	n := pqDeferred.Add(1)
++	if n == 1 || n%500 == 0 {
++		log.Warn("[PQ] gap snapshot keys not seeded yet (bulk sync): deferring "+what+" signature check", "round", round, "gap", gap, "deferredTotal", n)
++	}
++	return true
++}
++
++// verifyPQMessage verifies a PQ vote/timeout signature; (false, nil) when the
++// signer is outside candidates.
++func (x *XDPoS_v2) verifyPQMessage(chain rules.ChainHeaderReader, hash common.Hash, kind string, gapNumber uint64, signer common.Address, sig types.Signature, candidates []common.Address) (bool, error) {
++	if signer == (common.Address{}) {
++		return false, errPQSignerMissing
++	}
++	if len(candidates) == 0 {
++		return false, errors.New("empty masternode list detected when verifying message signatures")
++	}
++	member := false
++	for _, c := range candidates {
++		if c == signer {
++			member = true
++			break
++		}
++	}
++	if !member {
++		return false, nil
++	}
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		return false, err
++	}
++	pk := keys[signer]
++	if pk == nil {
++		return false, errPQSignerNoKey
++	}
++	if !pk.Verify(hash[:], x.pqContext(kind), sig) {
++		return false, errPQBadSignature
++	}
++	return true, nil
++}
++
++// buildPQCert keeps one valid signature per masternode, in index order, and
++// returns the signer bitmap with them.
++func (x *XDPoS_v2) buildPQCert(chain rules.ChainHeaderReader, hash common.Hash, kind string, gapNumber uint64, items []pqSigned, masternodes []common.Address) ([]byte, []types.Signature) {
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		log.Warn("[buildPQCert] cannot load PQ keys", "gap", gapNumber, "err", err)
++		return nil, nil
++	}
++	index := make(map[common.Address]int, len(masternodes))
++	for i, mn := range masternodes {
++		index[mn] = i
++	}
++	ctx := x.pqContext(kind)
++	chosen := make(map[int]types.Signature, len(items))
++	for _, it := range items {
++		i, ok := index[it.signer]
++		if !ok {
++			continue
++		}
++		if _, dup := chosen[i]; dup {
++			continue
++		}
++		pk := keys[it.signer]
++		if pk == nil || !pk.Verify(hash[:], ctx, it.sig) {
++			log.Warn("[buildPQCert] dropping invalid pooled signature", "signer", it.signer, "kind", kind)
++			continue
++		}
++		chosen[i] = it.sig
++	}
++	indices := make([]int, 0, len(chosen))
++	for i := range chosen {
++		indices = append(indices, i)
++	}
++	sort.Ints(indices)
++	sigs := make([]types.Signature, len(indices))
++	for j, i := range indices {
++		sigs[j] = chosen[i]
++	}
++	return types.NewSignerBitmap(len(masternodes), indices), sigs
++}
++
++// verifyPQCert checks a PQ QC/TC: canonical bitmap over masternodes, one
++// signature per set bit, threshold (before any signature work), and every
++// signature valid under the signer's registered key. Bitmap positions make a
++// key count at most once.
++func (x *XDPoS_v2) verifyPQCert(chain rules.ChainHeaderReader, hash common.Hash, kind string, gapNumber uint64, bitmap []byte, sigs []types.Signature, masternodes []common.Address, certThreshold float64, belowThreshold error) error {
++	indices, err := types.SignerIndices(bitmap, len(masternodes))
++	if err != nil {
++		return fmt.Errorf("%w: %v", errPQCertShape, err)
++	}
++	if len(indices) != len(sigs) {
++		return fmt.Errorf("%w: %d signers, %d signatures", errPQCertShape, len(indices), len(sigs))
++	}
++	if len(masternodes) == 0 || !certQuorumReached(len(indices), len(masternodes), certThreshold) {
++		return belowThreshold
++	}
++	keys, err := x.pqKeysAt(chain, gapNumber)
++	if err != nil {
++		return err
++	}
++	ctx := x.pqContext(kind)
++	var eg errgroup.Group
++	eg.SetLimit(runtime.NumCPU())
++	for j, i := range indices {
++		signer, sig := masternodes[i], sigs[j]
++		eg.Go(func() error {
++			pk := keys[signer]
++			if pk == nil {
++				return fmt.Errorf("%w: %s", errPQSignerNoKey, signer.Hex())
++			}
++			if !pk.Verify(hash[:], ctx, sig) {
++				return fmt.Errorf("%w from %s", errPQBadSignature, signer.Hex())
++			}
++			return nil
++		})
++	}
++	return eg.Wait()
++}
++
++// verifyPQQC is the post-quantum half of verifyQC.
++func (x *XDPoS_v2) verifyPQQC(chain rules.ChainHeaderReader, qc *types.QuorumCert, masternodes []common.Address) error {
++	hash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: qc.ProposedBlockInfo, GapNumber: qc.GapNumber})
++	err := x.verifyPQCert(chain, hash, pqsig.KindVote, qc.GapNumber, qc.Signers, qc.Signatures, masternodes,
++		x.getCertThreshold(uint64(qc.ProposedBlockInfo.Round)), ErrInvalidQCSignatures)
++	if err != nil && deferPQ(err, "QC", qc.ProposedBlockInfo.Round, qc.GapNumber) {
++		return ErrPQCheckDeferred
++	}
++	return err
++}
++
++// verifyPQTC is the post-quantum half of verifyTC.
++func (x *XDPoS_v2) verifyPQTC(chain rules.ChainHeaderReader, tc *types.TimeoutCert, masternodes []common.Address) error {
++	hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: tc.Round, GapNumber: tc.GapNumber})
++	err := x.verifyPQCert(chain, hash, pqsig.KindTimeout, tc.GapNumber, tc.Signers, tc.Signatures, masternodes,
++		x.getCertThreshold(uint64(tc.Round)), ErrInvalidTCSignatures)
++	if err != nil && deferPQ(err, "TC", tc.Round, tc.GapNumber) {
++		return nil
++	}
++	return err
++}
++
++// verifyVoteSignature verifies a vote under the scheme its GapNumber selects and
++// returns the signer (recovered for ECDSA, named for PQ).
++func (x *XDPoS_v2) verifyVoteSignature(chain rules.ChainHeaderReader, vote *types.Vote, candidates []common.Address) (bool, common.Address, error) {
++	hash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: vote.ProposedBlockInfo, GapNumber: vote.GapNumber})
++	if x.isPQGap(vote.GapNumber) {
++		ok, err := x.verifyPQMessage(chain, hash, pqsig.KindVote, vote.GapNumber, vote.PQSigner, vote.Signature, candidates)
++		return ok, vote.PQSigner, err
++	}
++	if vote.PQSigner != (common.Address{}) {
++		return false, common.Address{}, errPQFieldInECDSAMsg
++	}
++	return VerifyMsgSignature(hash, vote.Signature, candidates)
++}
++
++// verifyTimeoutSignature is verifyVoteSignature for timeouts.
++func (x *XDPoS_v2) verifyTimeoutSignature(chain rules.ChainHeaderReader, t *types.Timeout, candidates []common.Address) (bool, common.Address, error) {
++	hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: t.Round, GapNumber: t.GapNumber})
++	if x.isPQGap(t.GapNumber) {
++		ok, err := x.verifyPQMessage(chain, hash, pqsig.KindTimeout, t.GapNumber, t.PQSigner, t.Signature, candidates)
++		return ok, t.PQSigner, err
++	}
++	if t.PQSigner != (common.Address{}) {
++		return false, common.Address{}, errPQFieldInECDSAMsg
++	}
++	return VerifyMsgSignature(hash, t.Signature, candidates)
++}
++
++// filterPQEligible keeps the candidates that have a PQ key, in order.
++func filterPQEligible(candidates []common.Address, keys map[common.Address]hexutil.Bytes) []common.Address {
++	out := make([]common.Address, 0, len(candidates))
++	for _, c := range candidates {
++		if _, ok := keys[c]; ok {
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++// UpdateSnapshotPQKeys records the registry keys read from the gap block's
++// state in that gap's snapshot and marks it seeded. Called from XDPoS.Finalize
++// right after the snapshot is seeded from 0x88.
++func (x *XDPoS_v2) UpdateSnapshotPQKeys(gapBlockHash common.Hash, keys map[common.Address]hexutil.Bytes) error {
++	snap, ok := x.snapshots.Get(gapBlockHash)
++	if !ok || snap == nil {
++		var err error
++		if snap, err = loadSnapshotV2(x.db, gapBlockHash); err != nil {
++			return err
++		}
++		if snap == nil {
++			return fmt.Errorf("no snapshot for gap block %x", gapBlockHash)
++		}
++	}
++	cp := *snap
++	cp.PQKeys = keys
++	cp.PQSeeded = true
++	x.snapshots.Add(cp.Hash, &cp)
++	x.pqPubKeys.Remove(cp.Hash)
++	return storeSnapshotV2(x.db, &cp)
++}
++
++// qcMasternodes resolves the masternode list a QC for blockInfo is checked
++// against, exactly as verifyQC does (round index first, then epoch switch).
++func (x *XDPoS_v2) qcMasternodes(chain rules.ChainHeaderReader, blockInfo *types.BlockInfo) ([]common.Address, error) {
++	if _, mns := x.MasternodesForRound(blockInfo.Round); len(mns) > 0 {
++		return mns, nil
++	}
++	info, err := x.GetEpochSwitchInfo(chain, nil, blockInfo.Hash)
++	if err != nil {
++		return nil, err
++	}
++	return info.Masternodes, nil
++}
++
++// tcMasternodes resolves the masternode list a TC with gapNumber is checked
++// against, exactly as verifyTC does.
++func (x *XDPoS_v2) tcMasternodes(chain rules.ChainHeaderReader, gapNumber uint64) ([]common.Address, error) {
++	h := chain.GetHeaderByNumber(gapNumber + x.config.Gap)
++	if h == nil {
++		return nil, fmt.Errorf("no epoch switch header for gap %d", gapNumber)
++	}
++	info, err := x.GetEpochSwitchInfo(chain, h, h.Hash())
++	if err != nil {
++		return nil, err
++	}
++	return info.Masternodes, nil
++}
+diff --git a/consensus/xdpos/engines/engine_v2/snapshot.go b/consensus/xdpos/engines/engine_v2/snapshot.go
+index 9a06c56..003d060 100644
+--- a/consensus/xdpos/engines/engine_v2/snapshot.go
++++ b/consensus/xdpos/engines/engine_v2/snapshot.go
+@@ -14,6 +14,7 @@ import (
+ 	lru "github.com/hashicorp/golang-lru/v2"
+ 
+ 	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/hexutil"
+ 	"github.com/erigontech/erigon/common/log/v3"
+ 	"github.com/erigontech/erigon/db/kv"
+ 	"github.com/erigontech/erigon/execution/protocol/rules"
+@@ -41,6 +42,12 @@ type SnapshotV2 struct {
+ 	Hash                common.Hash      `json:"hash"`                // Gap block hash
+ 	NextEpochCandidates []common.Address `json:"masterNodes"`         // Active masternodes for next epoch
+ 	Penalties           []common.Address `json:"penalties,omitempty"` // Penalty addresses (comeback pool)
++
++	// PQKeys: ML-DSA-44 keys of candidates registered (PoP-checked) in the PQ key
++	// registry at this gap block; PQSeeded marks the set as read from the gap
++	// block state (an empty set is then authoritative). Unseeded = unknown.
++	PQKeys   map[common.Address]hexutil.Bytes `json:"pqKeys,omitempty"`
++	PQSeeded bool                             `json:"pqSeeded,omitempty"`
+ }
+ 
+ // newSnapshotV2 creates a new V2 snapshot for the gap block
+diff --git a/consensus/xdpos/engines/engine_v2/timeout_worker.go b/consensus/xdpos/engines/engine_v2/timeout_worker.go
+index eff3310..439ef4d 100644
+--- a/consensus/xdpos/engines/engine_v2/timeout_worker.go
++++ b/consensus/xdpos/engines/engine_v2/timeout_worker.go
+@@ -8,8 +8,10 @@ package engine_v2
+ 
+ import (
+ 	"fmt"
++	"github.com/erigontech/erigon/crypto/pqsig"
+ 	"time"
+ 
++	"github.com/erigontech/erigon/common"
+ 	"github.com/erigontech/erigon/common/log/v3"
+ 	"github.com/erigontech/erigon/consensus/xdpos/types"
+ 	"github.com/erigontech/erigon/execution/protocol/rules"
+@@ -198,7 +200,15 @@ func (x *XDPoS_v2) sendTimeout(chain rules.ChainHeaderReader) error {
+ 		return nil
+ 	}
+ 
+-	sig, err := signFn(signer, signHash[:])
++	var (
++		sig      []byte
++		pqSigner common.Address
++	)
++	if x.isPQGap(gapNumber) {
++		sig, pqSigner, err = x.signPQ(signHash, pqsig.KindTimeout)
++	} else {
++		sig, err = signFn(signer, signHash[:])
++	}
+ 	if err != nil {
+ 		return fmt.Errorf("[sendTimeout] signFn error: %w", err)
+ 	}
+@@ -207,6 +217,7 @@ func (x *XDPoS_v2) sendTimeout(chain rules.ChainHeaderReader) error {
+ 		Round:     round,
+ 		Signature: types.Signature(sig),
+ 		GapNumber: gapNumber,
++		PQSigner:  pqSigner,
+ 	}
+ 	timeoutMsg.SetSigner(signer)
+ 
+diff --git a/consensus/xdpos/engines/engine_v2/verify.go b/consensus/xdpos/engines/engine_v2/verify.go
+index 23259dd..9a8c09d 100644
+--- a/consensus/xdpos/engines/engine_v2/verify.go
++++ b/consensus/xdpos/engines/engine_v2/verify.go
+@@ -114,6 +114,27 @@ func (x *XDPoS_v2) verifyQC(chain rules.ChainHeaderReader, quorumCert *types.Quo
+ 		}
+ 	}
+ 
++	// Post-quantum QC: signer bitmap + ML-DSA, keys from the gap snapshot.
++	if x.isPQGap(quorumCert.GapNumber) {
++		if quorumCert.ProposedBlockInfo.Round > 0 {
++			if err := x.verifyPQQC(chain, quorumCert, epochInfo.Masternodes); err != nil {
++				log.Warn("[verifyQC] post-quantum QC rejected", "QCNumber", quorumCert.ProposedBlockInfo.Number, "QCRound", quorumCert.ProposedBlockInfo.Round, "gap", quorumCert.GapNumber, "err", err)
++				return err
++			}
++		}
++		return x.VerifyBlockInfo(chain, quorumCert.ProposedBlockInfo, parentHeader)
++	}
++	if quorumCert.Signers != nil {
++		return errPQFieldInECDSAMsg
++	}
++	// Downgrade guard: an ECDSA QC whose block lies in a post-quantum epoch.
++	if x.config.PQConsensusBlock != nil && epochInfo.EpochSwitchBlockInfo != nil && epochInfo.EpochSwitchBlockInfo.Number != nil {
++		if exp := CalculateGapNumber(epochInfo.EpochSwitchBlockInfo.Number.Uint64(), x.config.Epoch, x.config.Gap); x.isPQGap(exp) {
++			log.Warn("[verifyQC] ECDSA QC in a post-quantum epoch", "QCNumber", quorumCert.ProposedBlockInfo.Number, "QCRound", quorumCert.ProposedBlockInfo.Round, "gap", quorumCert.GapNumber, "expectedGap", exp)
++			return errPQDowngrade
++		}
++	}
++
+ 	// Remove duplicate signatures
+ 	signatures, duplicates := UniqueSignatures(quorumCert.Signatures)
+ 	if len(duplicates) != 0 {
+@@ -336,6 +357,14 @@ func (x *XDPoS_v2) verifyTC(chain rules.ChainHeaderReader, timeoutCert *types.Ti
+ 		return fmt.Errorf("[verifyTC] Unable to get epoch switch info: %w", err)
+ 	}
+ 
++	// Post-quantum TC: signer bitmap + ML-DSA, keys from the gap snapshot.
++	if x.isPQGap(timeoutCert.GapNumber) {
++		return x.verifyPQTC(chain, timeoutCert, epochInfo.Masternodes)
++	}
++	if timeoutCert.Signers != nil {
++		return errPQFieldInECDSAMsg
++	}
++
+ 	// Remove duplicate signatures
+ 	signatures, duplicates := UniqueSignatures(timeoutCert.Signatures)
+ 	if len(duplicates) != 0 {
+@@ -479,6 +508,9 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain rules.ChainHeaderReader, syncInfo
+ 	// Verify QC
+ 	if syncInfo.HighestQuorumCert != nil {
+ 		err := x.verifyQC(chain, syncInfo.HighestQuorumCert, nil)
++		if errors.Is(err, ErrPQCheckDeferred) {
++			err = nil
++		}
+ 		if err != nil {
+ 			log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC",
+ 				"blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number,
+@@ -607,7 +639,10 @@ func (x *XDPoS_v2) VerifyHeaderQC(chain rules.ChainHeaderReader, header *etypes.
+ 		return fmt.Errorf("parent header not found: %v", header.ParentHash.Hex())
+ 	}
+ 
+-	return x.verifyQC(chain, quorumCert, parentHeader)
++	if err := x.verifyQC(chain, quorumCert, parentHeader); err != nil && !errors.Is(err, ErrPQCheckDeferred) {
++		return err
++	}
++	return nil
+ }
+ 
+ // VerifyHeaderQCDirect verifies a QC with direct parent header
+diff --git a/consensus/xdpos/engines/engine_v2/vote.go b/consensus/xdpos/engines/engine_v2/vote.go
+index 98ea373..b339ac8 100644
+--- a/consensus/xdpos/engines/engine_v2/vote.go
++++ b/consensus/xdpos/engines/engine_v2/vote.go
+@@ -8,6 +8,7 @@ package engine_v2
+ 
+ import (
+ 	"fmt"
++	"github.com/erigontech/erigon/crypto/pqsig"
+ 	"math/big"
+ 
+ 	"github.com/erigontech/erigon/common"
+@@ -142,7 +143,16 @@ func (x *XDPoS_v2) sendVote(chain rules.ChainHeaderReader, blockInfo *types.Bloc
+ 		return nil
+ 	}
+ 
+-	sig, err := signFn(signer, sigHash[:])
++	// ML-DSA once gapNumber is at or past PQConsensusBlock.
++	var (
++		sig      []byte
++		pqSigner common.Address
++	)
++	if x.isPQGap(gapNumber) {
++		sig, pqSigner, err = x.signPQ(sigHash, pqsig.KindVote)
++	} else {
++		sig, err = signFn(signer, sigHash[:])
++	}
+ 	if err != nil {
+ 		log.Error("[sendVote] signFn error", "blockHash", blockInfo.Hash, "err", err)
+ 		return err
+@@ -157,6 +167,7 @@ func (x *XDPoS_v2) sendVote(chain rules.ChainHeaderReader, blockInfo *types.Bloc
+ 		ProposedBlockInfo: blockInfo,
+ 		Signature:         types.Signature(sig),
+ 		GapNumber:         gapNumber,
++		PQSigner:          pqSigner,
+ 	}
+ 	voteMsg.SetSigner(signer)
+ 
+diff --git a/consensus/xdpos/pq.go b/consensus/xdpos/pq.go
+new file mode 100755
+index 0000000..6245ac7
+--- /dev/null
++++ b/consensus/xdpos/pq.go
+@@ -0,0 +1,76 @@
++package xdpos
++
++import (
++	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/hexutil"
++	"github.com/erigontech/erigon/common/log/v3"
++	"github.com/erigontech/erigon/contracts/pqregistry"
++	"github.com/erigontech/erigon/crypto/pqsig"
++	"github.com/erigontech/erigon/execution/chain"
++	execstate "github.com/erigontech/erigon/execution/state"
++	"github.com/erigontech/erigon/execution/tracing"
++	"github.com/erigontech/erigon/execution/types"
++	"github.com/erigontech/erigon/execution/types/accounts"
++)
++
++// injectPQRegistry places the PQ key registry code at XDPoS.PQRegistryBlock
++// (PQConsensusBlock minus two epochs) unless the address already has code.
++// Runs for V1 and V2 blocks (the registry block can predate the V2 switch).
++// Same rule as XDPoSChain MaybeInjectPQRegistry / geth-XDC injectPQRegistry.
++func (c *XDPoS) injectPQRegistry(header *types.Header, state *execstate.IntraBlockState) {
++	n, ok := c.config.PQRegistryBlock()
++	if !ok || header.Number.Uint64() != n {
++		return
++	}
++	if execstate.HasCode(state, chain.PQKeyRegistryAddress) {
++		return
++	}
++	if err := state.SetCode(accounts.InternAddress(chain.PQKeyRegistryAddress), pqregistry.RuntimeCode, tracing.CodeChangeUnspecified); err != nil {
++		log.Error("[PQ] deploying the post-quantum key registry failed", "number", n, "err", err)
++		return
++	}
++	log.Info("[PQ] post-quantum key registry deployed", "number", n, "address", chain.PQKeyRegistryAddress, "pqConsensusBlock", c.config.PQConsensusBlock)
++}
++
++// readPQKeys reads the registered ML-DSA keys of candidates from the registry
++// and keeps those whose proof of possession verifies. Never nil: an empty map
++// means "seeded, nobody registered".
++func readPQKeys(state *execstate.IntraBlockState, candidates []common.Address) map[common.Address]hexutil.Bytes {
++	out := make(map[common.Address]hexutil.Bytes)
++	if !execstate.HasCode(state, chain.PQKeyRegistryAddress) {
++		return out
++	}
++	for _, cand := range candidates {
++		pk := execstate.GetMappingBytes(state, chain.PQKeyRegistryAddress, pqregistry.SlotPQKey, cand)
++		if len(pk) == 0 {
++			continue
++		}
++		pop := execstate.GetMappingBytes(state, chain.PQKeyRegistryAddress, pqregistry.SlotPQPoP, cand)
++		if err := pqsig.VerifyPoP(cand, pk, pop); err != nil {
++			log.Warn("[PQ] ignoring PQ key with a bad proof of possession", "candidate", cand, "err", err)
++			continue
++		}
++		out[cand] = pk
++	}
++	return out
++}
++
++// seedPQKeys stores the gap block's registry keys in its V2 snapshot (PQ gaps only).
++func (c *XDPoS) seedPQKeys(number uint64, header *types.Header, state *execstate.IntraBlockState, candidates []common.Address) {
++	if c.v2Engine == nil || !c.config.IsPQGap(number) {
++		return
++	}
++	keys := readPQKeys(state, candidates)
++	if err := c.v2Engine.UpdateSnapshotPQKeys(header.Hash(), keys); err != nil {
++		log.Error("[PQ] storing gap snapshot PQ keys failed", "gap", number, "err", err)
++		return
++	}
++	log.Info("[PQ] gap snapshot PQ keys seeded", "gap", number, "candidates", len(candidates), "withKey", len(keys))
++}
++
++// AuthorizePQ hands the ML-DSA signing key to the V2 engine.
++func (c *XDPoS) AuthorizePQ(key *pqsig.PrivateKey) {
++	if c.v2Engine != nil {
++		c.v2Engine.AuthorizePQ(key)
++	}
++}
+diff --git a/consensus/xdpos/reward.go b/consensus/xdpos/reward.go
+index bfbd870..e17dca8 100644
+--- a/consensus/xdpos/reward.go
++++ b/consensus/xdpos/reward.go
+@@ -62,6 +62,10 @@ func RewardInflationWithChain(chainReward *big.Int, number uint64, blockPerYear
+ 		tipNoHalving = TIPNoHalvingMNRewardMainnet
+ 	}
+ 
++	if tipNoHalvingOverride > 0 {
++		tipNoHalving = tipNoHalvingOverride
++	}
++
+ 	// After TIPNoHalvingMNReward: no halving applies
+ 	if tipNoHalving > 0 && number >= tipNoHalving {
+ 		return chainReward
+diff --git a/consensus/xdpos/types/consensus_v2.go b/consensus/xdpos/types/consensus_v2.go
+index 71215bf..4d33fdd 100644
+--- a/consensus/xdpos/types/consensus_v2.go
++++ b/consensus/xdpos/types/consensus_v2.go
+@@ -9,6 +9,7 @@ import (
+ 	"math/big"
+ 
+ 	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/hexutil"
+ 	"github.com/erigontech/erigon/execution/rlp"
+ 	"golang.org/x/crypto/sha3"
+ )
+@@ -32,6 +33,9 @@ type Vote struct {
+ 	ProposedBlockInfo *BlockInfo     `json:"proposedBlockInfo"`
+ 	Signature         Signature      `json:"signature"`
+ 	GapNumber         uint64         `json:"gapNumber"`
++	// PQSigner names the signer of a post-quantum vote (ML-DSA has no key
++	// recovery). Empty, and omitted from the RLP, for ECDSA votes.
++	PQSigner common.Address `json:"pqSigner,omitempty" rlp:"optional"`
+ }
+ 
+ // Hash returns the hash of the vote
+@@ -60,6 +64,8 @@ type Timeout struct {
+ 	Round     Round
+ 	Signature Signature
+ 	GapNumber uint64
++	// PQSigner: see Vote.PQSigner.
++	PQSigner common.Address `rlp:"optional"`
+ }
+ 
+ // Hash returns the hash of the timeout
+@@ -98,6 +104,10 @@ type QuorumCert struct {
+ 	ProposedBlockInfo *BlockInfo  `json:"proposedBlockInfo"`
+ 	Signatures        []Signature `json:"signatures"`
+ 	GapNumber         uint64      `json:"gapNumber"`
++	// Signers is the post-quantum signer bitmap over the epoch masternode list
++	// (bit i, LSB-first per byte = masternode i); Signatures holds one signature
++	// per set bit in index order. Nil (and omitted from the RLP) for ECDSA QCs.
++	Signers hexutil.Bytes `json:"signers,omitempty" rlp:"optional"`
+ }
+ 
+ // TimeoutCert (TC) represents 2/3 timeout votes
+@@ -105,6 +115,8 @@ type TimeoutCert struct {
+ 	Round      Round
+ 	Signatures []Signature
+ 	GapNumber  uint64
++	// Signers: see QuorumCert.Signers.
++	Signers hexutil.Bytes `rlp:"optional"`
+ }
+ 
+ // ExtraFields_v2 contains the parsed extra fields in block header for XDPoS 2.0
+diff --git a/consensus/xdpos/types/consensus_v2_pq.go b/consensus/xdpos/types/consensus_v2_pq.go
+new file mode 100644
+index 0000000..488d3bb
+--- /dev/null
++++ b/consensus/xdpos/types/consensus_v2_pq.go
+@@ -0,0 +1,68 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package types
++
++import (
++	"errors"
++	"math/bits"
++)
++
++// Signer bitmaps for post-quantum QCs and TCs.
++//
++// Bit i (LSB-first within each byte) refers to masternode i of the epoch the
++// certificate belongs to. The bitmap has exactly ceil(n/8) bytes for an epoch of
++// n masternodes, and every bit at or past n must be clear, so each set of
++// signers has one encoding only.
++
++var (
++	ErrSignerBitmapLength  = errors.New("signer bitmap length does not match the masternode count")
++	ErrSignerBitmapPadding = errors.New("signer bitmap sets a bit past the masternode count")
++)
++
++// SignerBitmapLen is the bitmap length in bytes for n masternodes.
++func SignerBitmapLen(n int) int { return (n + 7) / 8 }
++
++// NewSignerBitmap returns a bitmap with the given masternode indices set.
++// Indices must lie in [0, n).
++func NewSignerBitmap(n int, indices []int) []byte {
++	b := make([]byte, SignerBitmapLen(n))
++	for _, i := range indices {
++		b[i/8] |= 1 << (uint(i) % 8)
++	}
++	return b
++}
++
++// SignerIndices validates bitmap against n masternodes and returns the set
++// indices in ascending order.
++func SignerIndices(bitmap []byte, n int) ([]int, error) {
++	if len(bitmap) != SignerBitmapLen(n) {
++		return nil, ErrSignerBitmapLength
++	}
++	if rem := n % 8; rem != 0 && bitmap[len(bitmap)-1]>>uint(rem) != 0 {
++		return nil, ErrSignerBitmapPadding
++	}
++	out := make([]int, 0, SignerCount(bitmap))
++	for byteIdx, v := range bitmap {
++		for v != 0 {
++			bit := bits.TrailingZeros8(v)
++			out = append(out, byteIdx*8+bit)
++			v &= v - 1
++		}
++	}
++	return out, nil
++}
++
++// SignerCount is the number of set bits.
++func SignerCount(bitmap []byte) int {
++	c := 0
++	for _, v := range bitmap {
++		c += bits.OnesCount8(v)
++	}
++	return c
++}
+diff --git a/consensus/xdpos/xdc_forks_apply.go b/consensus/xdpos/xdc_forks_apply.go
+new file mode 100755
+index 0000000..4a40afc
+--- /dev/null
++++ b/consensus/xdpos/xdc_forks_apply.go
+@@ -0,0 +1,30 @@
++package xdpos
++
++import (
++	"math/big"
++
++	"github.com/erigontech/erigon/execution/chain"
++)
++
++// tipNoHalvingOverride, when non-zero, replaces the per-chain TIPNoHalvingMNReward.
++var tipNoHalvingOverride uint64
++
++// ApplyXDCForks overrides the package-level fork constants with the values from the
++// chain's genesis (one chain per process). Nil fields keep the defaults.
++func ApplyXDCForks(f *chain.XDCForks) {
++	if f == nil {
++		return
++	}
++	set := func(dst **big.Int, v *big.Int) {
++		if v != nil {
++			*dst = new(big.Int).Set(v)
++		}
++	}
++	set(&TIP2019Block, f.TIP2019Block)
++	set(&TIPSigning, f.TIPSigningBlock)
++	set(&TIPRandomize, f.TIPRandomizeBlock)
++	set(&TIPIncreaseMasternodes, f.TIPIncreaseMasternodesBlock)
++	if f.TIPNoHalvingMNRewardBlock != nil {
++		tipNoHalvingOverride = f.TIPNoHalvingMNRewardBlock.Uint64()
++	}
++}
+diff --git a/consensus/xdpos/xdpos.go b/consensus/xdpos/xdpos.go
+index d9de7da..55920af 100644
+--- a/consensus/xdpos/xdpos.go
++++ b/consensus/xdpos/xdpos.go
+@@ -214,6 +214,9 @@ type XDPoS struct {
+ 	recents         *lru.Cache[common.Hash, *Snapshot]
+ 	signatures      *lru.Cache[common.Hash, accounts.Address]
+ 	verifiedHeaders *lru.Cache[common.Hash, bool]
++	// qcDeferred: blocks whose header QC could not be checked yet (gap data not
++	// stored during header sync) -> re-verified in Finalize.
++	qcDeferred *lru.Cache[common.Hash, uint64]
+ 	BlockSigners    *lru.Cache[common.Hash, []types.Transaction]
+ 	proposals       map[accounts.Address]bool
+ 
+@@ -263,6 +266,7 @@ func New(config *chain.XDPoSConfig, db kv.RwDB) *XDPoS {
+ 	recents, _ := lru.New[common.Hash, *Snapshot](InmemorySnapshots)
+ 	signatures, _ := lru.New[common.Hash, accounts.Address](InmemorySignatures)
+ 	verifiedHeaders, _ := lru.New[common.Hash, bool](InmemorySnapshots)
++	qcDeferred, _ := lru.New[common.Hash, uint64](1 << 17)
+ 	blockSigners, _ := lru.New[common.Hash, []types.Transaction](BlockSignersCacheLimit)
+ 
+ 	// Create V2 engine for BFT verification (if V2 is configured)
+@@ -285,6 +289,7 @@ func New(config *chain.XDPoSConfig, db kv.RwDB) *XDPoS {
+ 		recents:         recents,
+ 		signatures:      signatures,
+ 		verifiedHeaders: verifiedHeaders,
++		qcDeferred:      qcDeferred,
+ 		BlockSigners:    blockSigners,
+ 		proposals:       make(map[accounts.Address]bool),
+ 		v2Engine:        v2Engine,
+@@ -520,8 +525,20 @@ func (c *XDPoS) Initialize(config *chain.Config, chain rules.ChainHeaderReader,
+ func (c *XDPoS) Finalize(config *chain.Config, header *types.Header, state *execstate.IntraBlockState,
+ 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chainReader rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
+ ) (types.FlatRequests, error) {
++	blockHash := header.Hash()
+ 	header.UncleHash = types.CalcUncleHash(nil)
+ 
++	// QCs deferred at header verification are checked now: execution runs in
++	// block order, so the gap header and its seeded snapshot/PQ keys exist.
++	if n, ok := c.qcDeferred.Peek(blockHash); ok {
++		if err := c.reverifyDeferredQC(chainReader, header); err != nil {
++			log.Error("[XDC] V2: deferred QC failed at execution, rejecting block", "number", n, "hash", blockHash, "error", err)
++			return nil, fmt.Errorf("deferred QC check failed for block %d: %w", n, err)
++		}
++		c.qcDeferred.Remove(blockHash)
++		qcReverified.Add(1)
++	}
++
+ 	// R3 parentState seam: capture the pre-block read state set by exec3 via
+ 	// SetPreBlockTxNum, then immediately clear the side-channel so stale state
+ 	// is never reused across blocks.  When nil (mining path, non-exec3 callers),
+@@ -534,6 +551,10 @@ func (c *XDPoS) Finalize(config *chain.Config, header *types.Header, state *exec
+ 
+ 	number := header.Number.Uint64()
+ 
++	// Post-quantum key registry: deployed two epochs before PQConsensusBlock,
++	// possibly in the V1 era, so it is done here for both engines.
++	c.injectPQRegistry(header, state)
++
+ 	// Seed V2 gap-block snapshot from 0x88 on-chain state — authoritative source.
+ 	// Mirrors geth XDPoS.Finalize (consensus/XDPoS/xdpos.go:1136-1148 UpdateM1).
+ 	c.seedV2GapSnapshot(number, header, state, chainReader, logger)
+@@ -624,7 +645,9 @@ func (c *XDPoS) seedV2GapSnapshot(number uint64, header *types.Header, state *ex
+ 	if err := c.v2Engine.UpdateSnapshotBySigners(chainReader, number, header.Hash(), candidates); err != nil {
+ 		logger.Error("[XDC] V2 gap-block snapshot update failed", "block", number, "err", err)
+ 		// Non-fatal: log and continue — sync should not be halted for this
++		return
+ 	}
++	c.seedPQKeys(number, header, state, candidates)
+ }
+ 
+ // FinalizeAndAssemble implements rules.EngineWriter.
+@@ -642,6 +665,7 @@ func (c *XDPoS) FinalizeAndAssemble(config *chain.Config, header *types.Header,
+ 	// for the NEXT epoch-switch block, it finds a state-authoritative 6-candidate
+ 	// snapshot (not a stale self-mined 5-candidate one). Pure extract-method: same
+ 	// logic as Finalize's seedV2GapSnapshot call; no state-root or receipt change.
++	c.injectPQRegistry(header, state) // idempotent: skipped when the code is already there
+ 	c.seedV2GapSnapshot(number, header, state, chain, logger)
+ 
+ 	return types.NewBlock(header, txs, nil, receipts, withdrawals), nil, nil
+@@ -1396,8 +1420,21 @@ func (c *XDPoS) verifyHeaderV2(chain rules.ChainHeaderReader, header *types.Head
+ 	// are absent from the DB.  If epoch info still cannot be resolved the QC is REJECTED
+ 	// outright — there is no safe lightweight fallback.  This mirrors the reference which
+ 	// has no isEpochInfoMissing bypass at all (geth v1.17.3 xdpos.go).
+-	if err := c.verifyQC(chain, extraFields.QuorumCert, parent); err != nil {
+-		// (B) INITIAL-SYNC RELAXATION — temporary, paired with the round-based fix (A).
++	if err := c.verifyQC(chain, extraFields.QuorumCert, parent); err != nil && !qcFailOpen {
++		if engine_v2.IsQCCheckDeferrable(err) {
++			// The gap header / snapshot / PQ keys this QC needs are not stored yet
++			// (header sync runs ahead of execution). Not a verdict: remember the
++			// block and re-verify its QC in Finalize, when they are.
++			c.qcDeferred.Add(header.Hash(), number)
++			if n := qcDeferredTotal.Add(1); n == 1 || n%1000 == 0 {
++				log.Warn("[XDC] V2: QC check deferred to execution (gap data not stored yet)", "number", number, "deferredTotal", n, "error", err)
++			}
++		} else {
++			log.Warn("[XDC] V2: invalid QC, rejecting header", "number", number, "error", err)
++			return fmt.Errorf("invalid QC in block %d: %w", number, err)
++		}
++	} else if err != nil {
++		// (B) INITIAL-SYNC RELAXATION (only with XDC_QC_FAIL_OPEN=1) — temporary, paired with the round-based fix (A).
+ 		// QC verification can fail during bulk header sync because our masternode-set
+ 		// resolution is block-number-based and returns the wrong epoch's set at
+ 		// round-based/timeout-shifted boundaries (geth #220/#222/#198), so signatures
+diff --git a/consensus/xdpos/xdpos_qc_defer.go b/consensus/xdpos/xdpos_qc_defer.go
+new file mode 100644
+index 0000000..a04cc3f
+--- /dev/null
++++ b/consensus/xdpos/xdpos_qc_defer.go
+@@ -0,0 +1,43 @@
++package xdpos
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"sync/atomic"
++
++	"github.com/erigontech/erigon/consensus/xdpos/engines/engine_v2"
++	"github.com/erigontech/erigon/execution/protocol/rules"
++	"github.com/erigontech/erigon/execution/types"
++)
++
++// qcFailOpen restores the old erigon-xdc #285 relaxation (every header-QC
++// failure non-fatal). Off by default: a QC that is actually invalid is now
++// rejected. Set XDC_QC_FAIL_OPEN=1 only if a canonical chain wedges on the
++// round-based masternode-set mis-resolution #285 describes.
++var qcFailOpen = os.Getenv("XDC_QC_FAIL_OPEN") == "1"
++
++var (
++	qcDeferredTotal atomic.Uint64
++	qcReverified    atomic.Uint64
++)
++
++// reverifyDeferredQC re-runs the header QC check of a block whose check was
++// deferred during header sync.
++func (c *XDPoS) reverifyDeferredQC(chain rules.ChainReader, header *types.Header) error {
++	if chain == nil {
++		return errors.New("no chain reader to re-verify the deferred QC")
++	}
++	extra, err := engine_v2.DecodeExtraFields(header.Extra)
++	if err != nil {
++		return fmt.Errorf("decode extra fields: %w", err)
++	}
++	parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
++	if parent == nil {
++		return fmt.Errorf("parent %x not found", header.ParentHash)
++	}
++	if err := c.verifyQC(chain, extra.QuorumCert, parent); err != nil {
++		return err
++	}
++	return nil
++}
+diff --git a/contracts/pqregistry/bytecode.go b/contracts/pqregistry/bytecode.go
+new file mode 100644
+index 0000000..d6d1c0c
+--- /dev/null
++++ b/contracts/pqregistry/bytecode.go
+@@ -0,0 +1,20 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Code generated from contract/PQKeyRegistry.sol. DO NOT EDIT BY HAND.
++//
++// Regenerate with:
++//
++//	solc 0.8.30 --evm-version london --optimize --bin-runtime contract/PQKeyRegistry.sol
++
++package pqregistry
++
++import "github.com/erigontech/erigon/common"
++
++// RuntimeCode is the deployed bytecode of PQKeyRegistry.
++var RuntimeCode = common.FromHex("608060405234801561001057600080fd5b50600436106100415760003560e01c8063786cd4d714610046578063cb51cdea1461005b578063f86420ec14610084575b600080fd5b61005961005436600461044d565b610097565b005b61006e6100693660046104d5565b610339565b60405161007b91906104f9565b60405180910390f35b61006e6100923660046104d5565b6103d3565b61052083146100ed5760405162461bcd60e51b815260206004820152601e60248201527f50514b657952656769737472793a207075626c6963206b65792073697a65000060448201526064015b60405180910390fd5b610974811461013e5760405162461bcd60e51b815260206004820152601760248201527f50514b657952656769737472793a20506f502073697a6500000000000000000060448201526064016100e4565b6001600160a01b0385166000908152602081905260409020805461016190610547565b1590506101ba5760405162461bcd60e51b815260206004820152602160248201527f50514b657952656769737472793a20616c7265616479207265676973746572656044820152601960fa1b60648201526084016100e4565b336001600160a01b0386161480610242575060405163b642facd60e01b81526001600160a01b0386166004820152339060889063b642facd90602401602060405180830381865afa158015610213573d6000803e3d6000fd5b505050506040513d601f19601f820116820180604052508101906102379190610581565b6001600160a01b0316145b6102b45760405162461bcd60e51b815260206004820152603c60248201527f50514b657952656769737472793a2073656e646572206973206e65697468657260448201527f207468652063616e646964617465206e6f7220697473206f776e65720000000060648201526084016100e4565b6001600160a01b03851660009081526020819052604090206102d7848683610603565b506001600160a01b03851660009081526001602052604090206102fb828483610603565b5060405133906001600160a01b038716907fc9342a8fdb7b354f11082d3e922a6009015b6e52fc4b283a521ea9a7c64e6cbe90600090a35050505050565b6001602052600090815260409020805461035290610547565b80601f016020809104026020016040519081016040528092919081815260200182805461037e90610547565b80156103cb5780601f106103a0576101008083540402835291602001916103cb565b820191906000526020600020905b8154815290600101906020018083116103ae57829003601f168201915b505050505081565b6000602081905290815260409020805461035290610547565b6001600160a01b038116811461040157600080fd5b50565b60008083601f84011261041657600080fd5b50813567ffffffffffffffff81111561042e57600080fd5b60208301915083602082850101111561044657600080fd5b9250929050565b60008060008060006060868803121561046557600080fd5b8535610470816103ec565b9450602086013567ffffffffffffffff81111561048c57600080fd5b61049888828901610404565b909550935050604086013567ffffffffffffffff8111156104b857600080fd5b6104c488828901610404565b969995985093965092949392505050565b6000602082840312156104e757600080fd5b81356104f2816103ec565b9392505050565b602081526000825180602084015260005b81811015610527576020818601810151604086840101520161050a565b506000604082850101526040601f19601f83011684010191505092915050565b600181811c9082168061055b57607f821691505b60208210810361057b57634e487b7160e01b600052602260045260246000fd5b50919050565b60006020828403121561059357600080fd5b81516104f2816103ec565b634e487b7160e01b600052604160045260246000fd5b601f8211156105fe57806000526020600020601f840160051c810160208510156105db5750805b601f840160051c820191505b818110156105fb57600081556001016105e7565b50505b505050565b67ffffffffffffffff83111561061b5761061b61059e565b61062f836106298354610547565b836105b4565b6000601f841160018114610663576000851561064b5750838201355b600019600387901b1c1916600186901b1783556105fb565b600083815260209020601f19861690835b828110156106945786850135825560209485019460019092019101610674565b50868210156106b15760001960f88860031b161c19848701351681555b505060018560011b018355505050505056fea264697066735822122082e72bcb62ca0b64d47393f7c4a8f8073482d557f2498dd4f9b0ca0d4985531864736f6c634300081e0033")
+diff --git a/contracts/pqregistry/contract/PQKeyRegistry.sol b/contracts/pqregistry/contract/PQKeyRegistry.sol
+new file mode 100644
+index 0000000..e42f711
+--- /dev/null
++++ b/contracts/pqregistry/contract/PQKeyRegistry.sol
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++pragma solidity 0.8.30;
++
++interface IXDCValidator {
++    function getCandidateOwner(address candidate) external view returns (address);
++}
++
++/// @title PQKeyRegistry
++/// @notice Masternode candidates register their ML-DSA-44 public key and a
++/// proof of possession here. Nodes read the storage directly at each gap block
++/// (core/state/statedb_pq.go) and verify the PoP off-chain, as the EVM has no
++/// ML-DSA precompile; a key with a bad PoP is ignored.
++///
++/// STORAGE LAYOUT IS CONSENSUS-CRITICAL: slot 0 = pqKey, slot 1 = pqPoP.
++///
++/// Keys are write-once in this version. A rotation that ECDSA alone could
++/// authorize would let a quantum attacker who forges the owner's ECDSA
++/// signature replace a masternode's PQ key, so rotation is left to a later
++/// version that requires a signature by the old PQ key.
++contract PQKeyRegistry {
++    mapping(address => bytes) public pqKey; // slot 0
++    mapping(address => bytes) public pqPoP; // slot 1
++
++    uint256 private constant PUBLIC_KEY_SIZE = 1312; // ML-DSA-44
++    uint256 private constant SIGNATURE_SIZE = 2420; // ML-DSA-44
++
++    IXDCValidator private constant VALIDATOR =
++        IXDCValidator(0x0000000000000000000000000000000000000088);
++
++    event PQKeyRegistered(address indexed candidate, address indexed sender);
++
++    function register(address candidate, bytes calldata pk, bytes calldata pop) external {
++        require(pk.length == PUBLIC_KEY_SIZE, "PQKeyRegistry: public key size");
++        require(pop.length == SIGNATURE_SIZE, "PQKeyRegistry: PoP size");
++        require(pqKey[candidate].length == 0, "PQKeyRegistry: already registered");
++        require(
++            msg.sender == candidate || VALIDATOR.getCandidateOwner(candidate) == msg.sender,
++            "PQKeyRegistry: sender is neither the candidate nor its owner"
++        );
++        pqKey[candidate] = pk;
++        pqPoP[candidate] = pop;
++        emit PQKeyRegistered(candidate, msg.sender);
++    }
++}
+diff --git a/contracts/pqregistry/pqregistry.go b/contracts/pqregistry/pqregistry.go
+new file mode 100644
+index 0000000..560b8c4
+--- /dev/null
++++ b/contracts/pqregistry/pqregistry.go
+@@ -0,0 +1,52 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Package pqregistry holds the post-quantum key registry system contract
++// (contract/PQKeyRegistry.sol): its runtime code, which is placed at
++// params.PQKeyRegistryAddress ahead of XDPoS.PQConsensusBlock, its storage
++// layout, which nodes read directly, and calldata packing for register.
++//
++// The bytecode is consensus-critical once a chain has injected it: changing it
++// changes the state root of the injection block.
++package pqregistry
++
++import (
++	"math/big"
++
++	"github.com/erigontech/erigon/common"
++)
++
++// Storage slots read by nodes. Must match the contract layout.
++const (
++	SlotPQKey uint64 = 0
++	SlotPQPoP uint64 = 1
++)
++
++// RegisterSelector is the selector of register(address,bytes,bytes).
++var RegisterSelector = common.FromHex("786cd4d7")
++
++// PackRegister ABI-encodes a call to register(candidate, pk, pop).
++func PackRegister(candidate common.Address, pk, pop []byte) []byte {
++	word := func(n int) []byte { return common.LeftPadBytes(big.NewInt(int64(n)).Bytes(), 32) }
++	dyn := func(b []byte) []byte {
++		out := word(len(b))
++		out = append(out, b...)
++		if pad := len(b) % 32; pad != 0 {
++			out = append(out, make([]byte, 32-pad)...)
++		}
++		return out
++	}
++	pkEnc, popEnc := dyn(pk), dyn(pop)
++	data := append([]byte{}, RegisterSelector...)
++	data = append(data, common.LeftPadBytes(candidate[:], 32)...)
++	data = append(data, word(3*32)...)            // offset of pk
++	data = append(data, word(3*32+len(pkEnc))...) // offset of pop
++	data = append(data, pkEnc...)
++	data = append(data, popEnc...)
++	return data
++}
+diff --git a/crypto/pqsig/pqsig.go b/crypto/pqsig/pqsig.go
+new file mode 100644
+index 0000000..d601def
+--- /dev/null
++++ b/crypto/pqsig/pqsig.go
+@@ -0,0 +1,172 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++// Package pqsig wraps ML-DSA-44 (FIPS 204) for XDPoS 2.0 post-quantum consensus
++// signatures: votes, timeouts and the proof of possession a masternode publishes
++// with its key in the PQ key registry.
++//
++// Signing is deterministic (FIPS 204 "randomized = false"). Consensus does not
++// need fresh randomness, and a deterministic signature means an honest node that
++// re-sends a vote produces the same bytes, so the vote pool does not fill with
++// copies. Verifiers must still never deduplicate by signature bytes: a dishonest
++// key holder can produce any number of distinct valid signatures.
++package pqsig
++
++import (
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"math/big"
++
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/crypto"
++)
++
++const (
++	// SchemeMLDSA44 is the scheme id stored next to a registered key.
++	SchemeMLDSA44 byte = 1
++
++	PublicKeySize = mldsa44.PublicKeySize // 1312
++	SignatureSize = mldsa44.SignatureSize // 2420
++	SeedSize      = mldsa44.SeedSize      // 32
++)
++
++// Message kinds, used to build the FIPS 204 context string. A signature made
++// for one kind never verifies as another.
++const (
++	KindVote    = "VOTE"
++	KindTimeout = "TIMEOUT"
++	kindPoP     = "POP"
++)
++
++var (
++	ErrPublicKeySize = fmt.Errorf("pqsig: public key must be %d bytes", PublicKeySize)
++	ErrSignatureSize = fmt.Errorf("pqsig: signature must be %d bytes", SignatureSize)
++	ErrSeedSize      = fmt.Errorf("pqsig: seed must be %d bytes", SeedSize)
++)
++
++// ConsensusContext returns the context string for a consensus message kind on
++// a chain: "XDPoS2-<KIND>:<chainID>". Binding the chain id keeps a vote from one
++// network from being replayed on another that shares masternode keys.
++func ConsensusContext(kind string, chainID *big.Int) []byte {
++	id := "0"
++	if chainID != nil {
++		id = chainID.String()
++	}
++	return []byte("XDPoS2-" + kind + ":" + id)
++}
++
++// PrivateKey is an ML-DSA-44 signing key together with the seed it came from.
++type PrivateKey struct {
++	seed [SeedSize]byte
++	sk   *mldsa44.PrivateKey
++	pub  []byte
++}
++
++// GenerateKey creates a new key from a random seed.
++func GenerateKey() (*PrivateKey, error) {
++	var seed [SeedSize]byte
++	if _, err := rand.Read(seed[:]); err != nil {
++		return nil, err
++	}
++	return newFromSeed(seed), nil
++}
++
++// FromSeed rebuilds a key from its 32-byte seed.
++func FromSeed(seed []byte) (*PrivateKey, error) {
++	if len(seed) != SeedSize {
++		return nil, ErrSeedSize
++	}
++	var s [SeedSize]byte
++	copy(s[:], seed)
++	return newFromSeed(s), nil
++}
++
++func newFromSeed(seed [SeedSize]byte) *PrivateKey {
++	pk, sk := mldsa44.NewKeyFromSeed(&seed)
++	return &PrivateKey{seed: seed, sk: sk, pub: pk.Bytes()}
++}
++
++// Seed returns a copy of the key's seed. It is the secret to back up.
++func (k *PrivateKey) Seed() []byte { return append([]byte(nil), k.seed[:]...) }
++
++// PublicKey returns a copy of the packed public key.
++func (k *PrivateKey) PublicKey() []byte { return append([]byte(nil), k.pub...) }
++
++// Sign signs msg under ctx, deterministically.
++func (k *PrivateKey) Sign(msg, ctx []byte) ([]byte, error) {
++	sig := make([]byte, SignatureSize)
++	if err := mldsa44.SignTo(k.sk, msg, ctx, false, sig); err != nil {
++		return nil, err
++	}
++	return sig, nil
++}
++
++// PublicKey is a parsed ML-DSA-44 public key. Parsing costs more than a
++// verification's hashing, so callers that verify many messages from the same
++// signer should keep the parsed form.
++type PublicKey struct {
++	pk *mldsa44.PublicKey
++}
++
++// ParsePublicKey checks the length and unpacks a public key.
++func ParsePublicKey(b []byte) (*PublicKey, error) {
++	if len(b) != PublicKeySize {
++		return nil, ErrPublicKeySize
++	}
++	pk := new(mldsa44.PublicKey)
++	if err := pk.UnmarshalBinary(b); err != nil {
++		return nil, err
++	}
++	return &PublicKey{pk: pk}, nil
++}
++
++// Verify reports whether sig is a valid signature of msg under ctx.
++func (p *PublicKey) Verify(msg, ctx, sig []byte) bool {
++	if p == nil || p.pk == nil || len(sig) != SignatureSize {
++		return false
++	}
++	return mldsa44.Verify(p.pk, msg, ctx, sig)
++}
++
++// Verify parses pub and verifies sig. It returns false for malformed input.
++func Verify(pub, msg, ctx, sig []byte) bool {
++	p, err := ParsePublicKey(pub)
++	if err != nil {
++		return false
++	}
++	return p.Verify(msg, ctx, sig)
++}
++
++// PoPMessage is what a proof of possession signs: the candidate address bound
++// to its public key. A PoP stops a node from registering someone else's public
++// key as its own: without signer recovery, that would let it claim their votes.
++func PoPMessage(candidate common.Address, pub []byte) []byte {
++	return crypto.Keccak256([]byte("XDPoS2-PQ-POP"), candidate[:], pub)
++}
++
++// MakePoP signs the proof of possession for candidate.
++func (k *PrivateKey) MakePoP(candidate common.Address) ([]byte, error) {
++	return k.Sign(PoPMessage(candidate, k.pub), []byte("XDPoS2-"+kindPoP))
++}
++
++// VerifyPoP checks a proof of possession. A key without a valid PoP must be
++// ignored, as if it had never been registered.
++func VerifyPoP(candidate common.Address, pub, pop []byte) error {
++	if len(pub) != PublicKeySize {
++		return ErrPublicKeySize
++	}
++	if len(pop) != SignatureSize {
++		return ErrSignatureSize
++	}
++	if !Verify(pub, PoPMessage(candidate, pub), []byte("XDPoS2-"+kindPoP), pop) {
++		return errors.New("pqsig: invalid proof of possession")
++	}
++	return nil
++}
+diff --git a/crypto/pqsig/pqsig_test.go b/crypto/pqsig/pqsig_test.go
+new file mode 100644
+index 0000000..819ba2b
+--- /dev/null
++++ b/crypto/pqsig/pqsig_test.go
+@@ -0,0 +1,105 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package pqsig
++
++import (
++	"bytes"
++	"math/big"
++	"testing"
++
++	"github.com/erigontech/erigon/common"
++)
++
++func mustKey(t testing.TB) *PrivateKey {
++	t.Helper()
++	k, err := GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return k
++}
++
++func TestSignVerify(t *testing.T) {
++	k := mustKey(t)
++	msg := []byte("block info hash")
++	ctx := ConsensusContext(KindVote, big.NewInt(20116))
++	sig, err := k.Sign(msg, ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(sig) != SignatureSize || len(k.PublicKey()) != PublicKeySize {
++		t.Fatalf("sizes: sig %d pub %d", len(sig), len(k.PublicKey()))
++	}
++	if !Verify(k.PublicKey(), msg, ctx, sig) {
++		t.Fatal("valid signature rejected")
++	}
++	// Wrong kind, wrong chain, wrong message, tampered signature, wrong key.
++	if Verify(k.PublicKey(), msg, ConsensusContext(KindTimeout, big.NewInt(20116)), sig) {
++		t.Fatal("vote signature verified as timeout")
++	}
++	if Verify(k.PublicKey(), msg, ConsensusContext(KindVote, big.NewInt(50)), sig) {
++		t.Fatal("signature replayed across chains")
++	}
++	if Verify(k.PublicKey(), []byte("other"), ctx, sig) {
++		t.Fatal("signature verified for another message")
++	}
++	bad := bytes.Clone(sig)
++	bad[100] ^= 1
++	if Verify(k.PublicKey(), msg, ctx, bad) {
++		t.Fatal("tampered signature verified")
++	}
++	if Verify(mustKey(t).PublicKey(), msg, ctx, sig) {
++		t.Fatal("signature verified under another key")
++	}
++	// Malformed lengths are rejected, not panicking.
++	if Verify(k.PublicKey()[:10], msg, ctx, sig) || Verify(k.PublicKey(), msg, ctx, sig[:10]) {
++		t.Fatal("malformed input accepted")
++	}
++}
++
++func TestDeterministic(t *testing.T) {
++	k := mustKey(t)
++	ctx := ConsensusContext(KindVote, big.NewInt(1))
++	a, _ := k.Sign([]byte("m"), ctx)
++	b, _ := k.Sign([]byte("m"), ctx)
++	if !bytes.Equal(a, b) {
++		t.Fatal("signing is not deterministic")
++	}
++}
++
++func TestSeedRoundTrip(t *testing.T) {
++	k := mustKey(t)
++	k2, err := FromSeed(k.Seed())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(k.PublicKey(), k2.PublicKey()) {
++		t.Fatal("seed does not reproduce key")
++	}
++	if _, err := FromSeed(make([]byte, 5)); err == nil {
++		t.Fatal("short seed accepted")
++	}
++}
++
++func TestPoP(t *testing.T) {
++	k := mustKey(t)
++	me := common.HexToAddress("0x1")
++	other := common.HexToAddress("0x2")
++	pop, err := k.MakePoP(me)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := VerifyPoP(me, k.PublicKey(), pop); err != nil {
++		t.Fatal(err)
++	}
++	// Another candidate cannot reuse my key with my PoP.
++	if VerifyPoP(other, k.PublicKey(), pop) == nil {
++		t.Fatal("PoP accepted for another candidate")
++	}
++	// A vote-context signature over the PoP message is not a PoP.
++	sig, _ := k.Sign(PoPMessage(me, k.PublicKey()), ConsensusContext(KindVote, nil))
++	if VerifyPoP(me, k.PublicKey(), sig) == nil {
++		t.Fatal("vote signature accepted as PoP")
++	}
++}
+diff --git a/execution/chain/chain_config.go b/execution/chain/chain_config.go
+index 3b317bd..4074ffb 100644
+--- a/execution/chain/chain_config.go
++++ b/execution/chain/chain_config.go
+@@ -126,6 +126,9 @@ type Config struct {
+ 	// reward-path behavior changes.
+ 	TIPUpgradeRewardBlock *uint64 `json:"tipUpgradeRewardBlock,omitempty"`
+ 
++	// XDC tip* fork blocks from a geth-format genesis (see xdc_forks.go).
++	XDCForks
++
+ 	// Various rules engines
+ 	Ethash *EthashConfig `json:"ethash,omitempty"`
+ 	Aura   *AuRaConfig   `json:"aura,omitempty"`
+@@ -386,6 +389,10 @@ func (c *Config) IsPetersburg(num uint64) bool {
+ // uploadKYC(string) call to the validator contract 0x...0088 — wedging erigon at
+ // net5050 block 10727 (header gasUsed=68988, erigon execution=67188). refs #300/#301.
+ func (c *Config) IsIstanbul(num uint64) bool {
++	// Genesis-declared TIPXDCXCancellationFee activates Istanbul semantics (geth-XDC).
++	if c.TIPXDCXCancellationFeeBlock != nil && c.TIPXDCXCancellationFeeBlock.Uint64() <= num {
++		return true
++	}
+ 	if c.ChainID != nil {
+ 		switch c.ChainID.Uint64() {
+ 		case 51: // Apothem testnet — TIPXDCXCancellationFee = 23,779,191
+@@ -889,6 +896,10 @@ type XDPoSConfig struct {
+ 	// V2 Configuration (XDPoS 2.0)
+ 	V2 *XDPoSV2Config `json:"v2,omitempty"`
+ 
++	// PQConsensusBlock: gap block from which consensus signatures are ML-DSA-44
++	// (post-quantum). Nil disables it. See xdpos_pq.go.
++	PQConsensusBlock *big.Int `json:"pqConsensusBlock,omitempty"`
++
+ 	// ChainID is injected at runtime (not from JSON) for chain-specific behavior
+ 	ChainID *big.Int `json:"-"`
+ }
+diff --git a/execution/chain/spec/config.go b/execution/chain/spec/config.go
+index 9adc04b..e7a3b6d 100644
+--- a/execution/chain/spec/config.go
++++ b/execution/chain/spec/config.go
+@@ -188,6 +188,13 @@ func applyDefaultXDPoSForkProfile(cfg *chain.Config) {
+ 		// plain-Ethereum fork schedules.
+ 		return
+ 	}
++	// Default only the base EVM forks that were present in the original XDC
++	// private-chain profile when the genesis file omits them. Critically, do
++	// NOT force LondonBlock=0 / MergeHeight=0 / EIP1559/Cancun here: doing so
++	// mutates the genesis header (baseFeePerGas, blob fields) for networks that
++	// were created without those activations at genesis, producing a genesis
++	// hash that differs from the live chain and prevents peering. The genesis
++	// file is the source of truth for its own fork schedule.
+ 	defaultForkBlock(&cfg.HomesteadBlock, 0)
+ 	defaultForkBlock(&cfg.TangerineWhistleBlock, 0)
+ 	defaultForkBlock(&cfg.SpuriousDragonBlock, 0)
+@@ -196,10 +203,9 @@ func applyDefaultXDPoSForkProfile(cfg *chain.Config) {
+ 	defaultForkBlock(&cfg.PetersburgBlock, 0)
+ 	defaultForkBlock(&cfg.IstanbulBlock, 0)
+ 	defaultForkBlock(&cfg.BerlinBlock, 0)
+-	defaultForkBlock(&cfg.LondonBlock, 0)
+-	defaultForkBlock(&cfg.MergeHeight, 0)
+-	defaultForkBlock(&cfg.Eip1559Block, 2250)
+-	defaultForkBlock(&cfg.CancunBlock, 3150)
++	// Leave LondonBlock, MergeHeight, Eip1559Block and CancunBlock as the
++	// genesis file specifies. If the network designer wants them at 0/2250/3150
++	// they can set them explicitly in the genesis JSON.
+ 
+ 	if cfg.XDPoS.V2 == nil {
+ 		cfg.XDPoS.V2 = &chain.XDPoSV2Config{CertThreshold: 0.667}
+diff --git a/execution/chain/xdc_forks.go b/execution/chain/xdc_forks.go
+new file mode 100755
+index 0000000..6006d1b
+--- /dev/null
++++ b/execution/chain/xdc_forks.go
+@@ -0,0 +1,37 @@
++package chain
++
++import "math/big"
++
++// XDCForks holds the XDC "tip*" fork blocks that a geth-format XDC genesis carries
++// in its chain config (same JSON names as XDPoSChain/geth-XDC). Embedded in Config so
++// they are parsed from --chain <genesis file> and persisted with the stored config.
++//
++// Before this, erigon ignored these fields and resolved the forks from per-chainId
++// tables (execution/protocol/xdc_forks.go), giving every unregistered net the mainnet
++// values: e.g. chain 20200 has tipSigningBlock=450 but erigon used 3,000,000, charged gas
++// for 0x89 sign txs and rejected block 451 ("gas used by execution: 418110, in header: 0").
++// A nil field keeps the old per-chain/default behaviour.
++type XDCForks struct {
++	TIP2019Block                *big.Int `json:"tip2019Block,omitempty"`
++	TIPSigningBlock             *big.Int `json:"tipSigningBlock,omitempty"`
++	TIPRandomizeBlock           *big.Int `json:"tipRandomizeBlock,omitempty"`
++	TIPIncreaseMasternodesBlock *big.Int `json:"tipIncreaseMasternodesBlock,omitempty"`
++	TIPNoHalvingMNRewardBlock   *big.Int `json:"tipNoHalvingMNRewardBlock,omitempty"`
++	TIPXDCXBlock                *big.Int `json:"tipXDCXBlock,omitempty"`
++	TIPXDCXLendingBlock         *big.Int `json:"tipXDCXLendingBlock,omitempty"`
++	TIPXDCXCancellationFeeBlock *big.Int `json:"tipXDCXCancellationFeeBlock,omitempty"`
++	TIPTRC21FeeBlock            *big.Int `json:"tipTRC21FeeBlock,omitempty"`
++	TIPXDCXMinerDisableBlock    *big.Int `json:"tipXDCXMinerDisableBlock,omitempty"`
++	TIPXDCXReceiverDisableBlock *big.Int `json:"tipXDCXReceiverDisableBlock,omitempty"`
++	DenylistBlock               *big.Int `json:"denylistBlock,omitempty"`
++	Gas50xBlock                 *big.Int `json:"gas50xBlock,omitempty"`
++}
++
++// HasAny reports whether the genesis set any XDC tip fork.
++func (f *XDCForks) HasAny() bool {
++	return f != nil && (f.TIP2019Block != nil || f.TIPSigningBlock != nil || f.TIPRandomizeBlock != nil ||
++		f.TIPIncreaseMasternodesBlock != nil || f.TIPNoHalvingMNRewardBlock != nil || f.TIPXDCXBlock != nil ||
++		f.TIPXDCXLendingBlock != nil || f.TIPXDCXCancellationFeeBlock != nil || f.TIPTRC21FeeBlock != nil ||
++		f.TIPXDCXMinerDisableBlock != nil || f.TIPXDCXReceiverDisableBlock != nil || f.DenylistBlock != nil ||
++		f.Gas50xBlock != nil)
++}
+diff --git a/execution/chain/xdpos_pq.go b/execution/chain/xdpos_pq.go
+new file mode 100755
+index 0000000..43771dd
+--- /dev/null
++++ b/execution/chain/xdpos_pq.go
+@@ -0,0 +1,63 @@
++package chain
++
++import (
++	"errors"
++	"fmt"
++
++	"github.com/erigontech/erigon/common"
++)
++
++// PQKeyRegistryAddress is the system contract masternodes register their ML-DSA
++// public keys in (0x5051 = "PQ"). Same address as XDPoSChain/geth-XDC.
++var PQKeyRegistryAddress = common.HexToAddress("0x0000000000000000000000000000000000005051")
++
++// PQRegistryLeadEpochs is how many epochs before PQConsensusBlock the registry
++// code is placed in state.
++const PQRegistryLeadEpochs = 2
++
++var ErrInvalidPQConsensusBlock = errors.New("invalid XDPoS.PQConsensusBlock")
++
++// IsGapBlock reports whether number is a gap block (number % Epoch == Epoch-Gap).
++func (c *XDPoSConfig) IsGapBlock(number uint64) bool {
++	return c != nil && c.Epoch > 0 && c.Gap < c.Epoch && number%c.Epoch == c.Epoch-c.Gap
++}
++
++// CheckPQConsensusBlock validates the post-quantum fork height: a gap block
++// strictly after the V2 switch.
++func (c *XDPoSConfig) CheckPQConsensusBlock() error {
++	if c == nil || c.PQConsensusBlock == nil {
++		return nil
++	}
++	if !c.PQConsensusBlock.IsUint64() || c.PQConsensusBlock.Sign() <= 0 {
++		return fmt.Errorf("%w: %v is not a positive block number", ErrInvalidPQConsensusBlock, c.PQConsensusBlock)
++	}
++	n := c.PQConsensusBlock.Uint64()
++	if !c.IsGapBlock(n) {
++		return fmt.Errorf("%w: %d is not a gap block (want number %% Epoch == Epoch-Gap = %d)", ErrInvalidPQConsensusBlock, n, c.Epoch-c.Gap)
++	}
++	if c.V2 != nil && c.V2.SwitchBlock != nil && n <= c.V2.SwitchBlock.Uint64() {
++		return fmt.Errorf("%w: %d is not after the V2 switch block %v", ErrInvalidPQConsensusBlock, n, c.V2.SwitchBlock)
++	}
++	return nil
++}
++
++// IsPQGap reports whether consensus messages that name gapNumber, and the
++// snapshot taken at gapNumber, use post-quantum (ML-DSA-44) signatures.
++func (c *XDPoSConfig) IsPQGap(gapNumber uint64) bool {
++	return c != nil && c.PQConsensusBlock != nil && c.PQConsensusBlock.IsUint64() &&
++		c.PQConsensusBlock.Sign() > 0 && gapNumber >= c.PQConsensusBlock.Uint64()
++}
++
++// PQRegistryBlock is the block in whose Finalize the registry code is placed:
++// PQRegistryLeadEpochs epochs before the fork, never before block 1.
++func (c *XDPoSConfig) PQRegistryBlock() (uint64, bool) {
++	if c == nil || c.PQConsensusBlock == nil || !c.PQConsensusBlock.IsUint64() || c.PQConsensusBlock.Sign() <= 0 {
++		return 0, false
++	}
++	n := c.PQConsensusBlock.Uint64()
++	lead := PQRegistryLeadEpochs * c.Epoch
++	if n <= lead {
++		return 1, true
++	}
++	return n - lead, true
++}
+diff --git a/execution/protocol/xdc_forks.go b/execution/protocol/xdc_forks.go
+index b3499eb..134be28 100644
+--- a/execution/protocol/xdc_forks.go
++++ b/execution/protocol/xdc_forks.go
+@@ -11,6 +11,7 @@ import (
+ 	"math/big"
+ 
+ 	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/execution/chain"
+ 	"github.com/erigontech/erigon/execution/state"
+ 	"github.com/erigontech/erigon/execution/tracing"
+ 	"github.com/erigontech/erigon/execution/types"
+@@ -86,6 +87,9 @@ var TIPSigningLegacyDefault = big.NewInt(3000000)
+ // 0x89 (round-24), which the 3,000,000 default already reproduces for any block
+ // below 3,000,000 — so it now inherits the default like every other private net.
+ func GetTIPSigningBlock(chainID uint64) *big.Int {
++	if b := genesisFork(chainID, func(f *chain.XDCForks) *big.Int { return f.TIPSigningBlock }); b != nil {
++		return b
++	}
+ 	switch chainID {
+ 	case 5151: // net5151 RESET (genesis 0x51b4dfba, 2026-07): tipSigningBlock=4.
+ 		// Registered live devnet: at block 4 the engine wipes the BlockSigners
+@@ -101,6 +105,9 @@ func GetTIPSigningBlock(chainID uint64) *big.Int {
+ 
+ // GetTIPTRC21FeeBlock returns the TIPTRC21Fee fork block for the given chain ID
+ func GetTIPTRC21FeeBlock(chainID uint64) *big.Int {
++	if b := genesisFork(chainID, func(f *chain.XDCForks) *big.Int { return f.TIPTRC21FeeBlock }); b != nil {
++		return b
++	}
+ 	switch chainID {
+ 	case 5151: // net5151 RESET: tipTRC21FeeBlock=450 (genesis chain config)
+ 		return big.NewInt(450)
+@@ -119,6 +126,9 @@ func GetTIPTRC21FeeBlock(chainID uint64) *big.Int {
+ // Mainnet: 38,383,838 — Apothem: 23,779,191.
+ // Matches geth-1.17.3 common/types.go TIPXDCX.
+ func GetTIPXDCXBlock(chainID uint64) *big.Int {
++	if b := genesisFork(chainID, func(f *chain.XDCForks) *big.Int { return f.TIPXDCXBlock }); b != nil {
++		return b
++	}
+ 	switch chainID {
+ 	case 5151: // net5151 RESET: tipXDCXBlock=100 (genesis chain config)
+ 		return big.NewInt(100)
+@@ -137,6 +147,9 @@ func GetTIPXDCXBlock(chainID uint64) *big.Int {
+ // Mainnet: 80,370,900 — Apothem: 66,825,000.
+ // Matches geth-1.17.3 common/types.go TIPXDCXReceiverDisable.
+ func GetTIPXDCXReceiverDisableBlock(chainID uint64) *big.Int {
++	if b := genesisFork(chainID, func(f *chain.XDCForks) *big.Int { return f.TIPXDCXReceiverDisableBlock }); b != nil {
++		return b
++	}
+ 	switch chainID {
+ 	case 5151: // net5151 RESET: tipXDCXReceiverDisableBlock=450 — XDCx empty-tx window is [100, 450)
+ 		return big.NewInt(450)
+@@ -158,6 +171,9 @@ func GetTIPXDCXReceiverDisableBlock(chainID uint64) *big.Int {
+ // tipRandomizeBlock=4 from the genesis chain config. All other chains keep the
+ // 3,464,000 default the engine has always used, preserving validated behaviour.
+ func GetTIPRandomizeBlock(chainID uint64) *big.Int {
++	if b := genesisFork(chainID, func(f *chain.XDCForks) *big.Int { return f.TIPRandomizeBlock }); b != nil {
++		return b
++	}
+ 	switch chainID {
+ 	case 5151: // net5151 RESET: tipRandomizeBlock=4 (genesis chain config)
+ 		return big.NewInt(4)
+diff --git a/execution/protocol/xdc_forks_genesis.go b/execution/protocol/xdc_forks_genesis.go
+new file mode 100755
+index 0000000..1dc6780
+--- /dev/null
++++ b/execution/protocol/xdc_forks_genesis.go
+@@ -0,0 +1,31 @@
++package protocol
++
++import (
++	"math/big"
++	"sync"
++
++	"github.com/erigontech/erigon/execution/chain"
++)
++
++// genesisXDCForks: chainId -> *chain.XDCForks parsed from that chain's genesis.
++// Takes precedence over the per-chainId tables in xdc_forks.go.
++var genesisXDCForks sync.Map
++
++// RegisterXDCForks records the genesis-declared XDC tip forks for chainID.
++func RegisterXDCForks(chainID uint64, f *chain.XDCForks) {
++	if chainID == 0 || !f.HasAny() {
++		return
++	}
++	genesisXDCForks.Store(chainID, f)
++}
++
++func genesisFork(chainID uint64, pick func(*chain.XDCForks) *big.Int) *big.Int {
++	v, ok := genesisXDCForks.Load(chainID)
++	if !ok {
++		return nil
++	}
++	if b := pick(v.(*chain.XDCForks)); b != nil {
++		return new(big.Int).Set(b)
++	}
++	return nil
++}
+diff --git a/execution/state/xdc_pq.go b/execution/state/xdc_pq.go
+new file mode 100755
+index 0000000..f9d9297
+--- /dev/null
++++ b/execution/state/xdc_pq.go
+@@ -0,0 +1,52 @@
++// Post-quantum key registry storage reads (XDPoS PQ consensus).
++
++package state
++
++import (
++	"math/big"
++
++	"github.com/erigontech/erigon/common"
++	"github.com/erigontech/erigon/common/crypto"
++	"github.com/erigontech/erigon/execution/types/accounts"
++)
++
++// maxMappingBytesLen bounds GetMappingBytes; registry values are an ML-DSA-44
++// public key (1312 B) and a proof of possession (2420 B).
++const maxMappingBytesLen = 8 * 1024
++
++// GetMappingBytes reads the Solidity `bytes` value of mapping(address => bytes)
++// at storage slot `slot` of `contract`, for `key`. Same layout rules as
++// XDPoSChain/geth StateDB.GetMappingBytes. Returns nil when unset.
++func GetMappingBytes(statedb *IntraBlockState, contract common.Address, slot uint64, key common.Address) []byte {
++	addr := accounts.InternAddress(contract)
++	p := common.BigToHash(GetLocMappingAtKey(addressToHash(key), slot))
++	hv := getState(statedb, addr, p)
++	head := hv.Bytes32()
++	if head[31]&1 == 0 {
++		n := int(head[31] / 2) // short form: data inline, length*2 in the low byte
++		if n == 0 {
++			return nil
++		}
++		return append([]byte(nil), head[:n]...)
++	}
++	lenBig := new(big.Int).Rsh(new(big.Int).SetBytes(head[:]), 1)
++	if !lenBig.IsInt64() || lenBig.Int64() > maxMappingBytesLen {
++		return nil
++	}
++	n := int(lenBig.Int64())
++	out := make([]byte, 0, n+31)
++	base := crypto.Keccak256Hash(p[:]).Big()
++	for i := 0; len(out) < n; i++ {
++		loc := common.BigToHash(new(big.Int).Add(base, big.NewInt(int64(i))))
++		wv := getState(statedb, addr, loc)
++		word := wv.Bytes32()
++		out = append(out, word[:]...)
++	}
++	return out[:n]
++}
++
++// HasCode reports whether contract has code in statedb.
++func HasCode(statedb *IntraBlockState, contract common.Address) bool {
++	n, err := statedb.GetCodeSize(accounts.InternAddress(contract))
++	return err == nil && n > 0
++}
+diff --git a/go.mod b/go.mod
+index 4749df4..f717a64 100644
+--- a/go.mod
++++ b/go.mod
+@@ -201,6 +201,7 @@ require (
+ 	github.com/ckaznocha/intrange v0.3.1 // indirect
+ 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
+ 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
++	github.com/cloudflare/circl v1.6.3
+ 	github.com/containerd/log v0.1.0 // indirect
+ 	github.com/coreos/go-systemd/v22 v22.5.0 // indirect
+ 	github.com/cpuguy83/go-md2man/v2 v2.0.7 // indirect
+diff --git a/go.sum b/go.sum
+index 06b4d47..a9aa7fe 100644
+--- a/go.sum
++++ b/go.sum
+@@ -1404,3 +1404,5 @@ sigs.k8s.io/yaml v1.6.0 h1:G8fkbMSAFqgEFgh4b1wmtzDnioxFCUgTZhlbj5P9QYs=
+ sigs.k8s.io/yaml v1.6.0/go.mod h1:796bPqUfzR/0jLAl6XjHl3Ck7MiyVv8dbTdyT3/pMf4=
+ zombiezen.com/go/sqlite v0.13.1 h1:qDzxyWWmMtSSEH5qxamqBFmqA2BLSSbtODi3ojaE02o=
+ zombiezen.com/go/sqlite v0.13.1/go.mod h1:Ht/5Rg3Ae2hoyh1I7gbWtWAl89CNocfqeb/aAMTkJr4=
++github.com/cloudflare/circl v1.6.3 h1:9GPOhQGF9MCYUeXyMYlqTR6a5gTrgR/fBLXvUgtVcg8=
++github.com/cloudflare/circl v1.6.3/go.mod h1:2eXP6Qfat4O/Yhh8BznvKnJ+uzEoTQ6jVKJRn81BiS4=
+diff --git a/node/eth/backend.go b/node/eth/backend.go
+index b0df79e..473ec50 100644
+--- a/node/eth/backend.go
++++ b/node/eth/backend.go
+@@ -1335,8 +1335,20 @@ func New(ctx context.Context, stack *node.Node, config *ethconfig.Config, logger
+ 	// analogue of geth-XDC's InsertChain on the NewBlock receive path. Without
+ 	// this, two erigon validators connect but never adopt each other's blocks.
+ 	if chainConfig.XDPoS != nil {
+-		backend.sentriesClient.SetXDCImportBlock(backend.execModule.InsertSelfMinedBlock)
+-		logger.Info("xdpos: wired peer-block import to ExecModule (refs #300)")
++		// Only in producer mode (the ExecModule-loop branch in Start). A StageLoop
++		// follower already canonizes gossiped blocks through the Headers/Bodies
++		// stages; wiring this too gives the node TWO block writers. InsertBlocks
++		// writes bodies into a long-lived MemoryMutation overlay whose EthTx
++		// sequence is a copy taken at overlay creation, so its flush rewinds the
++		// real sequence below txn IDs the Bodies stage already committed, and
++		// every later Bodies write fails with MDBX_EKEYMISMATCH forever
++		// (net 20200 n7, stuck at 32757 on 2026-12-07).
++		if config.Builder.XDCV1Produce {
++			backend.sentriesClient.SetXDCImportBlock(backend.execModule.InsertSelfMinedBlock)
++			logger.Info("xdpos: wired peer-block import to ExecModule (refs #300)")
++		} else {
++			logger.Info("xdpos: follower mode, peer blocks via StageLoop (peer-block import not wired)")
++		}
+ 
+ 		// XDPoS V2 post-canonization self-vote (#300): after any block is canonized
+ 		// via InsertSelfMinedBlock (self-mined OR peer-gossiped), run the engine's
+diff --git a/node/rulesconfig/config.go b/node/rulesconfig/config.go
+index 8bb4668..8322b83 100644
+--- a/node/rulesconfig/config.go
++++ b/node/rulesconfig/config.go
+@@ -115,6 +115,9 @@ func CreateRulesEngine(ctx context.Context, nodeConfig *nodecfg.Config, chainCon
+ 				// already covered by the static list in IsXDCChain; this adds the
+ 				// unregistered ones. Idempotent, engine-creation-time (not per-block).
+ 				protocol.RegisterXDCChainID(chainConfig.ChainID.Uint64())
++				// Genesis-declared XDC tip forks override the per-chainId tables.
++				protocol.RegisterXDCForks(chainConfig.ChainID.Uint64(), &chainConfig.XDCForks)
++				xdpos.ApplyXDCForks(&chainConfig.XDCForks)
+ 			}
+ 			eng = xdpos.New(chainConfig.XDPoS, db)
+ 		}
+diff --git a/p2p/protocols/eth/bft_handler.go b/p2p/protocols/eth/bft_handler.go
+index 419c32d..6ac2676 100644
+--- a/p2p/protocols/eth/bft_handler.go
++++ b/p2p/protocols/eth/bft_handler.go
+@@ -119,6 +119,9 @@ type BFTVote struct {
+ 	ProposedBlockNumber *big.Int    `json:"proposedBlockNumber"`
+ 	GapNumber           uint64      `json:"gapNumber"`
+ 	Signature           []byte      `json:"signature"`
++	// PQSigner names the signer of a post-quantum (ML-DSA) vote; zero for ECDSA.
++	// Trailing optional RLP field, so ECDSA votes keep their exact encoding.
++	PQSigner common.Address `json:"pqSigner,omitempty"`
+ }
+ 
+ // EncodeRLP emits the legacy XDPoSChain Vote wire shape:
+@@ -128,11 +131,15 @@ func (v *BFTVote) EncodeRLP(w io.Writer) error {
+ 	if num == nil {
+ 		num = new(big.Int)
+ 	}
+-	return rlp.Encode(w, []interface{}{
++	fields := []interface{}{
+ 		[]interface{}{v.ProposedBlock, v.Round, num},
+ 		v.Signature,
+ 		v.GapNumber,
+-	})
++	}
++	if v.PQSigner != (common.Address{}) {
++		fields = append(fields, v.PQSigner)
++	}
++	return rlp.Encode(w, fields)
+ }
+ 
+ // DecodeRLP parses the legacy XDPoSChain Vote wire shape (see EncodeRLP).
+@@ -145,10 +152,12 @@ func (v *BFTVote) DecodeRLP(s *rlp.Stream) error {
+ 		}
+ 		Signature []byte
+ 		GapNumber uint64
++		PQSigner  common.Address `rlp:"optional"`
+ 	}
+ 	if err := s.Decode(&dec); err != nil {
+ 		return err
+ 	}
++	v.PQSigner = dec.PQSigner
+ 	v.ProposedBlock = dec.BlockInfo.Hash
+ 	v.Round = dec.BlockInfo.Round
+ 	v.ProposedBlockNumber = dec.BlockInfo.Number
+@@ -166,11 +175,17 @@ type BFTTimeout struct {
+ 	Round     uint64 `json:"round"`
+ 	GapNumber uint64 `json:"gapNumber"`
+ 	Signature []byte `json:"signature"`
++	// PQSigner: see BFTVote.PQSigner.
++	PQSigner common.Address `json:"pqSigner,omitempty"`
+ }
+ 
+ // EncodeRLP emits the legacy XDPoSChain Timeout wire shape: [Round, Signature, GapNumber].
+ func (t *BFTTimeout) EncodeRLP(w io.Writer) error {
+-	return rlp.Encode(w, []interface{}{t.Round, t.Signature, t.GapNumber})
++	fields := []interface{}{t.Round, t.Signature, t.GapNumber}
++	if t.PQSigner != (common.Address{}) {
++		fields = append(fields, t.PQSigner)
++	}
++	return rlp.Encode(w, fields)
+ }
+ 
+ // DecodeRLP parses the legacy XDPoSChain Timeout wire shape (see EncodeRLP).
+@@ -179,10 +194,12 @@ func (t *BFTTimeout) DecodeRLP(s *rlp.Stream) error {
+ 		Round     uint64
+ 		Signature []byte
+ 		GapNumber uint64
++		PQSigner  common.Address `rlp:"optional"`
+ 	}
+ 	if err := s.Decode(&dec); err != nil {
+ 		return err
+ 	}
++	t.PQSigner = dec.PQSigner
+ 	t.Round = dec.Round
+ 	t.Signature = dec.Signature
+ 	t.GapNumber = dec.GapNumber
+diff --git a/txnprovider/txpool/pool.go b/txnprovider/txpool/pool.go
+index eaaec9f..3c62535 100644
+--- a/txnprovider/txpool/pool.go
++++ b/txnprovider/txpool/pool.go
+@@ -306,6 +306,11 @@ func (p *TxPool) start(ctx context.Context) error {
+ 
+ func (p *TxPool) OnNewBlock(ctx context.Context, stateChanges *remoteproto.StateChangeBatch, unwindTxns, unwindBlobTxns, minedTxns TxnSlots) error {
+ 	defer newBlockTimer.ObserveDuration(time.Now())
++	// An empty batch carries no block height; indexing ChangeBatch[len-1] below
++	// panicked with "index out of range [-1]" (seen on XDC net 20200 at the tip).
++	if stateChanges == nil || len(stateChanges.ChangeBatch) == 0 {
++		return nil
++	}
+ 
+ 	coreDB, cache := p.chainDB()
+ 	cache.OnNewBlock(stateChanges)
