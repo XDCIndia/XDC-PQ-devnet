@@ -1,0 +1,1 @@
+{"failures":null,"library":"cloudflare/circl v1.6.5","results":{"keyGen":{"Pass":25,"Fail":0,"NA":0},"sigGen deterministic exact":{"Pass":15,"Fail":0,"NA":0},"sigGen other interfaces":{"Pass":0,"Fail":0,"NA":90},"sigGen output verifies":{"Pass":30,"Fail":0,"NA":0},"sigVer":{"Pass":15,"Fail":0,"NA":0},"sigVer other interfaces":{"Pass":0,"Fail":0,"NA":45}}}

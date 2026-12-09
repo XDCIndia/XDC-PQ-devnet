@@ -1,0 +1,23 @@
+{
+ "blocks_sampled_every": 25,
+ "range": [
+  4500,
+  28940
+ ],
+ "produced_by": {
+  "XDPoSChain n1": 270,
+  "legacy XDC n5": 155,
+  "XDPoSChain n4": 193,
+  "geth n6": 119,
+  "XDPoSChain n3": 121,
+  "XDPoSChain n2": 120
+ },
+ "vote_signatures_by": {
+  "legacy XDC n5": 815,
+  "XDPoSChain n3": 785,
+  "XDPoSChain n2": 816,
+  "XDPoSChain n1": 822,
+  "XDPoSChain n4": 809,
+  "geth n6": 615
+ }
+}

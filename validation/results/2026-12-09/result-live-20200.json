@@ -1,0 +1,97 @@
+{
+ "chainId": 20200,
+ "head": 28941,
+ "blocks_checked": 301,
+ "range": [
+  4000,
+  28940
+ ],
+ "qc_kinds": {
+  "ML-DSA": 295,
+  "ECDSA": 6,
+  "V1": 0
+ },
+ "first_pq_qc_block": 4498,
+ "pq_key_epochs_gap_blocks": [
+  3150,
+  4050,
+  4950,
+  5850,
+  6750,
+  7650,
+  8550,
+  9450,
+  10350,
+  11250,
+  12150,
+  13050,
+  13950,
+  14850,
+  15750,
+  16650,
+  17550,
+  18450,
+  19350,
+  20250,
+  21150,
+  22050,
+  22950,
+  23850,
+  24750,
+  25650,
+  26550,
+  27450
+ ],
+ "committee_sizes": [
+  5,
+  6
+ ],
+ "clients": [
+  "http://127.0.0.1:38201",
+  "http://127.0.0.1:38205",
+  "http://127.0.0.1:38206"
+ ],
+ "checks": {
+  "header hash recomputed from RPC fields": {
+   "pass": 301,
+   "fail": 0
+  },
+  "certified block hash matches chain": {
+   "pass": 295,
+   "fail": 0
+  },
+  "bitmap well formed and >= threshold": {
+   "pass": 295,
+   "fail": 0
+  },
+  "signature count == bitmap popcount": {
+   "pass": 295,
+   "fail": 0
+  },
+  "registered key has valid PoP": {
+   "pass": 1402,
+   "fail": 0
+  },
+  "ML-DSA-44 vote signature valid (independent)": {
+   "pass": 1402,
+   "fail": 0
+  },
+  "QC fully valid": {
+   "pass": 295,
+   "fail": 0
+  },
+  "same block hash on every client": {
+   "pass": 301,
+   "fail": 0
+  }
+ },
+ "negative_tests_rejected": {
+  "flip one bit of the signature": "30/30",
+  "flip one bit of the signed message": "30/30",
+  "vote signature checked as a timeout (context kind)": "30/30",
+  "wrong chain id in the context": "30/30",
+  "verify with another masternode's key": "30/30",
+  "truncated signature": "30/30"
+ },
+ "verifier": "dilithium-py ML-DSA-44 + pycryptodome keccak, no client code"
+}
