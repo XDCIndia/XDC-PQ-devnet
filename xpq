@@ -8,6 +8,7 @@
 #   ./xpq join --network 20200 --client xdc           join a network running elsewhere
 #   ./xpq status | logs <node> | stop [node] | start [node] | down | reset
 #   ./xpq explorer start|stop|status                  dora block explorer for the network
+#   ./xpq pq new|fund|send|balance|verify             post-quantum accounts and transactions
 #
 # Run ./xpq help <command> for the flags of a command. Requirements: bash, curl,
 # python3; Go >= 1.26 to build clients. Linux and macOS.
@@ -243,7 +244,11 @@ set_addr() { sed -i.bak "s/^ADDR=.*/ADDR=$2/" "$1/node.env" && rm -f "$1/node.en
 # commands
 
 usage_up() { cat <<'EOF'
-./xpq up [--masternodes N] [--client xdc] [--bin PATH] [--explorer] [--stats NAME:SECRET@HOST:PORT]
+./xpq up [--masternodes N] [--client xdc] [--bin PATH] [--explorer] [--pq-tx-block N] [--stats NAME:SECRET@HOST:PORT]
+
+--pq-tx-block N turns on post-quantum accounts from block N: PQ transactions
+(type 0x50, ML-DSA-44) and the PQ verify precompiles. Needs a client built with
+them (xdc today); other clients split at the first PQ transaction.
 
 Starts a fresh local network from networks/local (chain 20250, 5 genesis
 masternodes with devnet-only keys). N may be 3..5. PQ keys are registered
@@ -252,10 +257,10 @@ in the first epoch after the PQ fork (block 3150). Block time 1 s.
 EOF
 }
 cmd_up() {
-  local n=5 client=xdc bin="" explorer=0 stats=""
+  local n=5 client=xdc bin="" explorer=0 stats="" pqtx=""
   while [ $# -gt 0 ]; do case $1 in
     --masternodes) n=$2; shift 2 ;; --client) client=$2; shift 2 ;; --bin) bin=$2; shift 2 ;;
-    --explorer) explorer=1; shift ;; --stats) stats=$2; shift 2 ;;
+    --explorer) explorer=1; shift ;; --stats) stats=$2; shift 2 ;; --pq-tx-block) pqtx=$2; shift 2 ;;
     -h|--help) usage_up; return ;; *) die "unknown flag $1 (./xpq help up)" ;; esac; done
   [ -f "$NET/net.env" ] && die "a network already exists in $NET ('./xpq start' resumes it, './xpq reset' deletes it)"
   case $client in xdc|oldxdc|geth) ;; *) die "genesis masternodes must be xdc, oldxdc or geth" ;; esac
@@ -266,6 +271,11 @@ cmd_up() {
   local src=$REPO/networks/local
   mkdir -p "$NET/nodes"
   cp "$src/genesis.json" "$NET/genesis.json"
+  if [ -n "$pqtx" ]; then
+    # PQ accounts: PQ transactions (type 0x50) + PQ verify precompiles from block $pqtx
+    python3 -c "import json,sys; p,n=sys.argv[1],int(sys.argv[2]); g=json.load(open(p)); g['config']['XDPoS']['pqTxBlock']=n; json.dump(g,open(p,'w'),indent=1)" "$NET/genesis.json" "$pqtx"
+    say "PQ accounts (transactions 0x50, precompiles 0x0113/0x0115/0x0120) active from block $pqtx"
+  fi
   echo "xpq-devnet" > "$PW"; chmod 600 "$PW"
   local chain; chain=$($LIB genesis "$NET/genesis.json" chainid)
   cat > "$NET/net.env" <<EOF
@@ -312,18 +322,32 @@ EOF
 }
 
 cmd__autoregister() {
+  # Each genesis masternode registers its own PQ key from its own node (its
+  # account is unlocked for sealing), so the genesis owner does not matter.
+  # Keep retrying until every key is in or the PQ gap block has passed.
   net_env
-  local f; f=$NET/nodes/$FUNDER_NODE
+  local f pqfork h d left
+  f=$NET/nodes/$FUNDER_NODE
+  pqfork=$($LIB genesis "$NET/genesis.json" pqfork)
   (node_env "$f"; $LIB wait-registry "$(rpc_url "$RPC")")
-  for d in $(node_dirs); do
-    ( node_env "$d"
-      [ "$ROLE" = masternode ] && [ -f "$d/staked" ] && [ ! -f "$d/pqregistered" ] || exit 0
-      data=$(pqkey_calldata "$BIN" "$d")
-      fr=$(. "$f/node.env"; echo "$RPC")
-      echo "$NAME: registering PQ key"
-      $LIB register "$(rpc_url "$fr")" "$data" && touch "$d/pqregistered" )
+  while true; do
+    left=0
+    for d in $(node_dirs); do
+      ( node_env "$d"
+        [ "$ROLE" = masternode ] && [ -f "$d/staked" ] && [ ! -f "$d/pqregistered" ] || exit 0
+        echo "$NAME: registering PQ key for $ADDR"
+        data=$(pqkey_calldata "$BIN" "$d")
+        $LIB register "$(rpc_url "$RPC")" "$data" "$ADDR" && touch "$d/pqregistered" ) || true
+      ( node_env "$d"; [ "$ROLE" = masternode ] && [ -f "$d/staked" ] && [ ! -f "$d/pqregistered" ] ) && left=$((left + 1))
+    done
+    [ "$left" = 0 ] && { echo "done: all PQ keys registered"; return 0; }
+    h=$(node_env "$f"; $LIB height "$(rpc_url "$RPC")" 2>/dev/null || echo 0)
+    if [ "$pqfork" -gt 0 ] && [ "$h" -ge "$pqfork" ]; then
+      echo "ERROR: $left masternode(s) still without a PQ key at block $h (PQ gap block $pqfork): they drop out of the committee"
+      return 1
+    fi
+    echo "$left key(s) left, retrying in 15 s (block $h)"; sleep 15
   done
-  echo "done"
 }
 
 usage_add() { cat <<'EOF'
@@ -455,6 +479,13 @@ cmd_status() {
   [ ${#specs[@]} -gt 0 ] || die "no nodes"
   echo "chain $CHAIN_ID ($NETWORK)   data: $NET"
   $LIB status "${specs[@]}"
+  local mn=0 reg=0
+  for d in $(node_dirs); do
+    ( node_env "$d"; [ "$ROLE" = masternode ] && [ -f "$d/staked" ] ) && mn=$((mn + 1))
+    [ -f "$d/pqregistered" ] && reg=$((reg + 1))
+  done
+  echo "PQ keys registered: $reg/$mn staked masternodes"
+  [ "$reg" -lt "$mn" ] && echo "WARNING: masternodes without a registered PQ key leave the committee at the PQ fork (block $($LIB genesis "$NET/genesis.json" pqfork))"
   [ -f "$NET/autoregister.log" ] && echo "auto PQ registration: $(tail -1 "$NET/autoregister.log")"
   df -Pm "$XPQ_HOME" | awk 'NR==2 {printf "disk free: %d MB\n", $4}'
 }
@@ -479,6 +510,52 @@ cmd_reset() {
   rm -rf "$NET"; say "deleted $NET"
 }
 
+usage_pq() {
+  cat <<'USAGE'
+./xpq pq new NAME                     create a PQ account (key in .xpq/pqkeys/NAME.key) and print its address
+./xpq pq address NAME
+./xpq pq fund NAME XDC                send XDC from the genesis owner (n1, ECDSA) to the PQ account
+./xpq pq balance NAME|ADDRESS
+./xpq pq send NAME --to ADDR --value XDC [--data HEX]   send a PQ transaction (ML-DSA-44)
+./xpq pq verify                       call the PQ verify precompile with valid and tampered signatures
+
+PQ accounts are controlled only by an ML-DSA-44 key: their address is
+keccak256("XDC-PQ-ADDRESS" || public key)[12:], and only a PQ transaction can move
+their funds. Needs XDPoS.pqTxBlock (./xpq up --pq-tx-block N).
+USAGE
+}
+pq_py() { # python with dilithium-py + pycryptodome (venv in .xpq on first use)
+  local v=$XPQ_HOME/venv
+  if [ ! -x "$v/bin/python" ] || ! "$v/bin/python" -c "import dilithium_py, Crypto" 2>/dev/null; then
+    say "setting up the PQ tool (python venv with dilithium-py) in $v" >&2
+    { python3 -m venv "$v" && "$v/bin/pip" install -q dilithium-py pycryptodome; } >&2 || die "could not install dilithium-py (needs python3-venv and internet)"
+  fi
+  "$v/bin/python" "$REPO/lib/pqtx.py" "$@"
+}
+cmd_pq() {
+  net_env
+  local action=${1:-help}; shift || true
+  local keys=$XPQ_HOME/pqkeys rpc
+  rpc=$(rpc_url "$(. "$NET/nodes/n1/node.env"; echo "$RPC")")
+  mkdir -p "$keys"; chmod 700 "$keys"
+  case $action in
+    new) [ -n "${1:-}" ] || die "usage: ./xpq pq new NAME"; pq_py new "$keys/$1.key" ;;
+    address) pq_py address "$keys/${1:?usage: ./xpq pq address NAME}.key" ;;
+    balance)
+      local a=${1:?usage: ./xpq pq balance NAME|ADDRESS}
+      [ -f "$keys/$a.key" ] && a=$(pq_py address "$keys/$a.key")
+      pq_py balance --rpc "$rpc" "$a" ;;
+    fund)
+      local name=${1:?usage: ./xpq pq fund NAME XDC} amount=${2:?usage: ./xpq pq fund NAME XDC} to owner wei
+      to=$(pq_py address "$keys/$name.key"); owner=$(. "$NET/nodes/n1/node.env"; echo "$ADDR")
+      wei=$(python3 -c "import sys; print(hex(int(float(sys.argv[1])*10**18)))" "$amount")
+      python3 "$REPO/lib/xpqlib.py" fund "$rpc" "$owner" "$to" "$wei" ;;
+    send) local name=${1:?usage: ./xpq pq send NAME --to ADDR --value XDC}; shift; pq_py send --rpc "$rpc" --key "$keys/$name.key" "$@" ;;
+    verify) pq_py verify --rpc "$rpc" ;;
+    *) usage_pq ;;
+  esac
+}
+
 cmd_explorer() {
   net_env
   local action=${1:-status}; shift || true
@@ -497,7 +574,7 @@ cmd_explorer() {
 
 cmd_help() {
   case ${1:-} in
-    up) usage_up ;; add) usage_add ;; join) usage_join ;; stake) usage_stake ;;
+    up) usage_up ;; add) usage_add ;; join) usage_join ;; stake) usage_stake ;; pq) usage_pq ;;
     build) echo "./xpq build <$(echo $CLIENTS | tr ' ' '|')> [--src DIR] [--repo URL]   (clones the patch's base commit, applies clients/<client>-pq.patch, builds into .xpq/bin)" ;;
     *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
   esac
@@ -505,7 +582,7 @@ cmd_help() {
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
+  build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
   -h|--help) cmd_help ;;
   *) die "unknown command '$cmd' (./xpq help)" ;;
 esac

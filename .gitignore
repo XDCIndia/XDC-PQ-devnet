@@ -11,3 +11,10 @@ explorer/run/
 # devnet-only keys of networks/local are public on purpose
 !networks/local/keys/*.key
 __pycache__/
+
+# local files that must never be committed
+mine.json
+mkkeystore.py
+mykeys/
+mypw.txt
+send.py

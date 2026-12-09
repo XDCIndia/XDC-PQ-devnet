@@ -50,6 +50,10 @@ cd ~/xdc-pq-devnet
 ./xpq down                                          # stop everything, keep data (./xpq start resumes)
 ./xpq reset                                         # delete the network
 ./xpq build <xdc|oldxdc|geth|erigon>                # build a client from its patch
+./xpq up --pq-tx-block 1                            # also turn on post-quantum accounts (see below)
+./xpq pq new alice; ./xpq pq fund alice 100         # PQ account, funded from an ECDSA account
+./xpq pq send alice --to 0x… --value 1              # PQ transaction (ML-DSA-44, type 0x50)
+./xpq pq verify                                     # PQ verify precompile, valid and tampered input
 ./xpq help <command>                                # flags of a command
 ```
 
@@ -76,6 +80,15 @@ For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ
 A masternode added with `xpq add --role masternode` is proposed with the minimum stake by the
 genesis owner (n1), registers its PQ key, restarts sealing, and enters the committee at a coming
 epoch switch. Before ~block 1810 the command waits for the registry.
+
+### Post-quantum accounts (transactions and precompiles)
+
+With `--pq-tx-block N` (genesis `XDPoS.pqTxBlock`) the chain also accepts **PQ transactions** (type
+0x50, signed with ML-DSA-44) from **PQ addresses** (`keccak256("XDC-PQ-ADDRESS" ‖ pk)[12:]`, which no
+ECDSA key controls), and offers **verify precompiles** to contracts: ML-DSA-44 at `0x…0120`, ML-DSA-65
+at `0x…0113` and SLH-DSA-SHA2-128s at `0x…0115` (the last two in the Bor / xOne format). A PQ transfer
+costs 93,000 gas. Spec: [docs/pq-accounts-spec.md](docs/pq-accounts-spec.md). Implemented in the xdc
+client; other clients do not have it yet and split at the first PQ transaction.
 
 ### Joining a network
 

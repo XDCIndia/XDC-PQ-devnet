@@ -1853,6 +1853,101 @@ index 000000000..c2d88d708
 +	}
 +	return out[:n]
 +}
+diff --git a/core/state_transition.go b/core/state_transition.go
+index c34d0e0db..fc72beaf0 100644
+--- a/core/state_transition.go
++++ b/core/state_transition.go
+@@ -260,6 +260,10 @@ type Message struct {
+ 	AccessList            types.AccessList
+ 	SetCodeAuthorizations []types.SetCodeAuthorization
+ 
++	// PQSigned is set for PQ transactions (type 0x50); they pay params.TxPQGas
++	// on top of the intrinsic gas for their ML-DSA-44 key and signature.
++	PQSigned bool
++
+ 	// When SkipNonceChecks is true, the message nonce is not checked against the
+ 	// account nonce in state.
+ 	// This field will be set to true for operations like RPC eth_call.
+@@ -286,6 +290,7 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, balanceFee, blo
+ 		Data:                  tx.Data(),
+ 		AccessList:            tx.AccessList(),
+ 		SetCodeAuthorizations: tx.SetCodeAuthorizations(),
++		PQSigned:              tx.Type() == types.PQTxType,
+ 		SkipNonceChecks:       false,
+ 		SkipTransactionChecks: false,
+ 		BalanceTokenFee:       balanceFee,
+@@ -475,7 +480,9 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
+ 	}
+ 	// Check that the access list is only present once type-1 is enabled. The pool
+ 	// gates type-1 on EIP-1559 here, so this follows the pool, not Berlin.
+-	if msg.AccessList != nil && !rules.IsEIP1559 {
++	// PQ transactions carry an access list and are enabled by XDPoS.PQTxBlock,
++	// independently of EIP-1559.
++	if msg.AccessList != nil && !rules.IsEIP1559 && !(msg.PQSigned && rules.IsPQTx) {
+ 		return fmt.Errorf("%w: access list tx (sender %v)", ErrTxTypeNotSupported, msg.From)
+ 	}
+ 	// Check that EIP-7702 authorization list signatures are well formed.
+@@ -536,6 +543,9 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if msg.PQSigned {
++		cost += params.TxPQGas
++	}
+ 	prior, sufficient := st.gasRemaining.Charge(vm.GasCosts{RegularGas: cost})
+ 	if !sufficient {
+ 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining.RegularGas, cost)
+diff --git a/core/txpool/legacypool/legacypool.go b/core/txpool/legacypool/legacypool.go
+index ebbc2eb9d..4de38406a 100644
+--- a/core/txpool/legacypool/legacypool.go
++++ b/core/txpool/legacypool/legacypool.go
+@@ -313,7 +313,7 @@ func New(config Config, chain BlockChain) *LegacyPool {
+ // pool, specifically, whether it is a Legacy, AccessList or Dynamic transaction.
+ func (pool *LegacyPool) Filter(tx *types.Transaction) bool {
+ 	switch tx.Type() {
+-	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType:
++	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType, types.PQTxType:
+ 		return true
+ 	default:
+ 		return false
+diff --git a/core/txpool/validation.go b/core/txpool/validation.go
+index dab48e7ee..1b94e497e 100644
+--- a/core/txpool/validation.go
++++ b/core/txpool/validation.go
+@@ -69,7 +69,13 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
+ 		return ErrMissingChainConfig
+ 	}
+ 	// Ensure transactions not implemented by the calling pool are rejected
+-	if opts.Accept&(1<<tx.Type()) == 0 {
++	// PQ transactions (type 0x50) do not fit the uint8 type bitmap: they are
++	// accepted by every pool once XDPoS.PQTxBlock is active at the head.
++	if tx.Type() == types.PQTxType {
++		if !opts.Config.IsPQTx(head.Number) {
++			return fmt.Errorf("%w: type %d rejected, PQ transactions not active", core.ErrTxTypeNotSupported, tx.Type())
++		}
++	} else if opts.Accept&(1<<tx.Type()) == 0 {
+ 		return fmt.Errorf("%w: tx type %v not supported by this pool", core.ErrTxTypeNotSupported, tx.Type())
+ 	}
+ 	// Before performing any expensive validations, sanity check that the tx is
+@@ -79,7 +85,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
+ 	}
+ 	// Ensure only transactions that have been enabled are accepted
+ 	rules := opts.Config.Rules(head.Number)
+-	if !rules.IsEIP1559 && tx.Type() != types.LegacyTxType {
++	if !rules.IsEIP1559 && tx.Type() != types.LegacyTxType && !(tx.Type() == types.PQTxType && rules.IsPQTx) {
+ 		return fmt.Errorf("%w: type %d rejected, pool not yet in EIP1559", core.ErrTxTypeNotSupported, tx.Type())
+ 	}
+ 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {
+@@ -174,6 +180,9 @@ func validateIntrinsicAndFloor(tx *types.Transaction, from common.Address, value
+ 	if err != nil {
+ 		return err
+ 	}
++	if tx.Type() == types.PQTxType {
++		intrGas += params.TxPQGas
++	}
+ 	if tx.Gas() < intrGas {
+ 		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas)
+ 	}
 diff --git a/core/types/consensus_v2.go b/core/types/consensus_v2.go
 index 5fc28c2f2..d2e1068ef 100644
 --- a/core/types/consensus_v2.go
@@ -2161,6 +2256,943 @@ index 000000000..23bb1ff54
 +	}
 +	if idx, err := SignerIndices([]byte{0x1f}, 5); err != nil || len(idx) != 5 {
 +		t.Fatalf("full 5-node bitmap: %v %v", idx, err)
++	}
++}
+diff --git a/core/types/receipt.go b/core/types/receipt.go
+index f6966c06a..a3f5a577f 100644
+--- a/core/types/receipt.go
++++ b/core/types/receipt.go
+@@ -215,7 +215,7 @@ func (r *Receipt) decodeTyped(b []byte) error {
+ 		return errShortTypedReceipt
+ 	}
+ 	switch b[0] {
+-	case DynamicFeeTxType, AccessListTxType, SetCodeTxType:
++	case DynamicFeeTxType, AccessListTxType, SetCodeTxType, PQTxType:
+ 		var data receiptRLP
+ 		err := rlp.DecodeBytes(b[1:], &data)
+ 		if err != nil {
+@@ -389,7 +389,7 @@ func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
+ 	}
+ 	w.WriteByte(r.Type)
+ 	switch r.Type {
+-	case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
++	case AccessListTxType, DynamicFeeTxType, SetCodeTxType, PQTxType:
+ 		rlp.Encode(w, data)
+ 	default:
+ 		// For unsupported types, write nothing. Since this is for
+diff --git a/core/types/transaction.go b/core/types/transaction.go
+index 0d37f2bc4..208a98507 100644
+--- a/core/types/transaction.go
++++ b/core/types/transaction.go
+@@ -200,6 +200,8 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
+ 		inner = new(DynamicFeeTx)
+ 	case SetCodeTxType:
+ 		inner = new(SetCodeTx)
++	case PQTxType:
++		inner = new(PQTx)
+ 	default:
+ 		return nil, ErrTxTypeNotSupported
+ 	}
+diff --git a/core/types/transaction_marshalling.go b/core/types/transaction_marshalling.go
+index 888125174..0b33821dc 100644
+--- a/core/types/transaction_marshalling.go
++++ b/core/types/transaction_marshalling.go
+@@ -45,6 +45,8 @@ type txJSON struct {
+ 	R                    *hexutil.Big           `json:"r"`
+ 	S                    *hexutil.Big           `json:"s"`
+ 	YParity              *hexutil.Uint64        `json:"yParity,omitempty"`
++	PubKey               *hexutil.Bytes         `json:"pubKey,omitempty"`      // PQ transactions
++	PQSignature          *hexutil.Bytes         `json:"pqSignature,omitempty"` // PQ transactions
+ 
+ 	// Only used for encoding:
+ 	Hash common.Hash `json:"hash"`
+@@ -140,6 +142,18 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
+ 		enc.S = (*hexutil.Big)(itx.S.ToBig())
+ 		yparity := itx.V.Uint64()
+ 		enc.YParity = (*hexutil.Uint64)(&yparity)
++
++	case *PQTx:
++		enc.ChainID = (*hexutil.Big)(itx.ChainID)
++		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
++		enc.To = tx.To()
++		enc.Gas = (*hexutil.Uint64)(&itx.Gas)
++		enc.GasPrice = (*hexutil.Big)(itx.GasPrice)
++		enc.Value = (*hexutil.Big)(itx.Value)
++		enc.Input = (*hexutil.Bytes)(&itx.Data)
++		enc.AccessList = &itx.AccessList
++		enc.PubKey = (*hexutil.Bytes)(&itx.PubKey)
++		enc.PQSignature = (*hexutil.Bytes)(&itx.Signature)
+ 	}
+ 	return json.Marshal(&enc)
+ }
+@@ -395,6 +409,45 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
+ 			}
+ 		}
+ 
++	case PQTxType:
++		var itx PQTx
++		inner = &itx
++		if dec.ChainID == nil {
++			return errors.New("missing required field 'chainId' in transaction")
++		}
++		itx.ChainID = (*big.Int)(dec.ChainID)
++		if dec.Nonce == nil {
++			return errors.New("missing required field 'nonce' in transaction")
++		}
++		itx.Nonce = uint64(*dec.Nonce)
++		if dec.To != nil {
++			itx.To = dec.To
++		}
++		if dec.Gas == nil {
++			return errors.New("missing required field 'gas' in transaction")
++		}
++		itx.Gas = uint64(*dec.Gas)
++		if dec.GasPrice == nil {
++			return errors.New("missing required field 'gasPrice' in transaction")
++		}
++		itx.GasPrice = (*big.Int)(dec.GasPrice)
++		if dec.Value == nil {
++			return errors.New("missing required field 'value' in transaction")
++		}
++		itx.Value = (*big.Int)(dec.Value)
++		if dec.Input == nil {
++			return errors.New("missing required field 'input' in transaction")
++		}
++		itx.Data = *dec.Input
++		if dec.AccessList != nil {
++			itx.AccessList = *dec.AccessList
++		}
++		if dec.PubKey == nil || dec.PQSignature == nil {
++			return errors.New("missing required field 'pubKey' or 'pqSignature' in PQ transaction")
++		}
++		itx.PubKey = *dec.PubKey
++		itx.Signature = *dec.PQSignature
++
+ 	default:
+ 		return ErrTxTypeNotSupported
+ 	}
+diff --git a/core/types/transaction_signing.go b/core/types/transaction_signing.go
+index 100964aac..d9f67643a 100644
+--- a/core/types/transaction_signing.go
++++ b/core/types/transaction_signing.go
+@@ -52,6 +52,9 @@ func MakeSigner(config *params.ChainConfig, blockNumber *big.Int) Signer {
+ 	default:
+ 		signer = FrontierSigner{}
+ 	}
++	if config.IsPQTx(blockNumber) && config.ChainID != nil {
++		signer = NewPQSigner(signer, config.ChainID)
++	}
+ 	return signer
+ }
+ 
+@@ -78,6 +81,9 @@ func LatestSigner(config *params.ChainConfig) Signer {
+ 	} else {
+ 		signer = HomesteadSigner{}
+ 	}
++	if config.ChainID != nil && config.XDPoS != nil && config.XDPoS.PQTxBlock != nil {
++		signer = NewPQSigner(signer, config.ChainID)
++	}
+ 	return signer
+ }
+ 
+@@ -91,7 +97,7 @@ func LatestSigner(config *params.ChainConfig) Signer {
+ func LatestSignerForChainID(chainID *big.Int) Signer {
+ 	var signer Signer
+ 	if chainID != nil {
+-		signer = NewPragueSigner(chainID)
++		signer = NewPQSigner(NewPragueSigner(chainID), chainID)
+ 	} else {
+ 		signer = HomesteadSigner{}
+ 	}
+diff --git a/core/types/tx_pq.go b/core/types/tx_pq.go
+new file mode 100755
+index 000000000..2cb6a4e18
+--- /dev/null
++++ b/core/types/tx_pq.go
+@@ -0,0 +1,238 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package types
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"math/big"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++	"github.com/XinFinOrg/XDPoSChain/rlp"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++)
++
++// PQTxType is a post-quantum transaction: authorized by an ML-DSA-44 (FIPS 204)
++// signature instead of secp256k1 ECDSA. Its sender is a PQ address derived from
++// the ML-DSA public key the transaction carries, so no elliptic-curve key can
++// move funds held by such an address. Enabled from XDPoS.PQTxBlock.
++const PQTxType = 0x50
++
++const (
++	// PQTxPublicKeySize and PQTxSignatureSize are the ML-DSA-44 sizes.
++	PQTxPublicKeySize = mldsa44.PublicKeySize
++	PQTxSignatureSize = mldsa44.SignatureSize
++)
++
++var (
++	// pqAddressDomain separates PQ addresses from ECDSA ones (keccak of a raw
++	// secp256k1 key), so a PQ address is never the address of an ECDSA key.
++	pqAddressDomain = []byte("XDC-PQ-ADDRESS")
++	// pqTxContext is the FIPS 204 context string of transaction signatures, so a
++	// transaction signature can never verify as a consensus vote and vice versa.
++	pqTxContext = []byte("XDC-PQ-TX")
++
++	ErrPQTxPublicKey = errors.New("pq transaction: malformed ML-DSA-44 public key")
++	ErrPQTxSignature = errors.New("pq transaction: invalid ML-DSA-44 signature")
++)
++
++// PQAddress returns the address of the account controlled by an ML-DSA-44
++// public key: the last 20 bytes of keccak256("XDC-PQ-ADDRESS" || pk).
++func PQAddress(pubKey []byte) common.Address {
++	return common.BytesToAddress(crypto.Keccak256(pqAddressDomain, pubKey)[12:])
++}
++
++// PQTx is the data of a post-quantum transaction.
++type PQTx struct {
++	ChainID    *big.Int
++	Nonce      uint64
++	GasPrice   *big.Int
++	Gas        uint64
++	To         *common.Address `rlp:"nil"` // nil means contract creation
++	Value      *big.Int
++	Data       []byte
++	AccessList AccessList
++	PubKey     []byte // ML-DSA-44 public key, 1,312 bytes; the sender is PQAddress(PubKey)
++	Signature  []byte // ML-DSA-44 signature, 2,420 bytes, over the signing hash
++}
++
++func (tx *PQTx) copy() TxData {
++	cpy := &PQTx{
++		Nonce:      tx.Nonce,
++		To:         copyAddressPtr(tx.To),
++		Data:       common.CopyBytes(tx.Data),
++		Gas:        tx.Gas,
++		AccessList: make(AccessList, len(tx.AccessList)),
++		PubKey:     common.CopyBytes(tx.PubKey),
++		Signature:  common.CopyBytes(tx.Signature),
++		Value:      new(big.Int),
++		ChainID:    new(big.Int),
++		GasPrice:   new(big.Int),
++	}
++	copy(cpy.AccessList, tx.AccessList)
++	if tx.Value != nil {
++		cpy.Value.Set(tx.Value)
++	}
++	if tx.ChainID != nil {
++		cpy.ChainID.Set(tx.ChainID)
++	}
++	if tx.GasPrice != nil {
++		cpy.GasPrice.Set(tx.GasPrice)
++	}
++	return cpy
++}
++
++func (tx *PQTx) txType() byte           { return PQTxType }
++func (tx *PQTx) chainID() *big.Int      { return tx.ChainID }
++func (tx *PQTx) accessList() AccessList { return tx.AccessList }
++func (tx *PQTx) data() []byte           { return tx.Data }
++func (tx *PQTx) gas() uint64            { return tx.Gas }
++func (tx *PQTx) gasPrice() *big.Int     { return tx.GasPrice }
++func (tx *PQTx) gasTipCap() *big.Int    { return tx.GasPrice }
++func (tx *PQTx) gasFeeCap() *big.Int    { return tx.GasPrice }
++func (tx *PQTx) value() *big.Int        { return tx.Value }
++func (tx *PQTx) nonce() uint64          { return tx.Nonce }
++func (tx *PQTx) to() *common.Address    { return tx.To }
++
++func (tx *PQTx) effectiveGasPrice(dst *big.Int, baseFee *big.Int) *big.Int {
++	return dst.Set(tx.GasPrice)
++}
++
++// rawSignatureValues reports zero V, R, S: a PQ transaction carries no ECDSA signature.
++func (tx *PQTx) rawSignatureValues() (v, r, s *big.Int) {
++	return new(big.Int), new(big.Int), new(big.Int)
++}
++
++func (tx *PQTx) setSignatureValues(chainID, v, r, s *big.Int) {
++	tx.ChainID = chainID
++}
++
++func (tx *PQTx) encode(b *bytes.Buffer) error { return rlp.Encode(b, tx) }
++func (tx *PQTx) decode(input []byte) error    { return rlp.DecodeBytes(input, tx) }
++
++// PQPublicKey returns the ML-DSA-44 public key of a PQ transaction, or nil.
++func (tx *Transaction) PQPublicKey() []byte {
++	if p, ok := tx.inner.(*PQTx); ok {
++		return common.CopyBytes(p.PubKey)
++	}
++	return nil
++}
++
++// PQSignature returns the ML-DSA-44 signature of a PQ transaction, or nil.
++func (tx *Transaction) PQSignature() []byte {
++	if p, ok := tx.inner.(*PQTx); ok {
++		return common.CopyBytes(p.Signature)
++	}
++	return nil
++}
++
++// PQSigHash is the hash a PQ transaction's signature covers:
++// keccak256(0x50 || rlp([chainId, nonce, gasPrice, gas, to, value, data, accessList, pubKey])).
++// It binds the public key, so the sender address is part of what is signed.
++func PQSigHash(tx *Transaction, chainID *big.Int) common.Hash {
++	return prefixedRlpHash(PQTxType, []interface{}{
++		chainID, tx.Nonce(), tx.GasPrice(), tx.Gas(), tx.To(), tx.Value(), tx.Data(), tx.AccessList(), tx.PQPublicKey(),
++	})
++}
++
++// pqSender verifies a PQ transaction and returns its sender.
++func pqSender(tx *Transaction, chainID *big.Int) (common.Address, error) {
++	p, ok := tx.inner.(*PQTx)
++	if !ok {
++		return common.Address{}, ErrTxTypeNotSupported
++	}
++	if p.ChainID == nil || chainID == nil || p.ChainID.Cmp(chainID) != 0 {
++		return common.Address{}, fmt.Errorf("%w: have %v want %v", ErrInvalidChainId, p.ChainID, chainID)
++	}
++	if len(p.PubKey) != PQTxPublicKeySize {
++		return common.Address{}, ErrPQTxPublicKey
++	}
++	var pk mldsa44.PublicKey
++	if err := pk.UnmarshalBinary(p.PubKey); err != nil {
++		return common.Address{}, ErrPQTxPublicKey
++	}
++	if len(p.Signature) != PQTxSignatureSize {
++		return common.Address{}, ErrPQTxSignature
++	}
++	h := PQSigHash(tx, chainID)
++	if !mldsa44.Verify(&pk, h[:], pqTxContext, p.Signature) {
++		return common.Address{}, ErrPQTxSignature
++	}
++	return PQAddress(p.PubKey), nil
++}
++
++// SignPQTx fills in the public key and signs a PQ transaction with an ML-DSA-44
++// key (deterministic signing). tx must hold a *PQTx.
++func SignPQTx(tx *Transaction, chainID *big.Int, sk *mldsa44.PrivateKey) (*Transaction, error) {
++	p, ok := tx.inner.(*PQTx)
++	if !ok {
++		return nil, ErrTxTypeNotSupported
++	}
++	pkb, err := sk.Public().(*mldsa44.PublicKey).MarshalBinary()
++	if err != nil {
++		return nil, err
++	}
++	cpy := p.copy().(*PQTx)
++	cpy.ChainID = new(big.Int).Set(chainID)
++	cpy.PubKey = pkb
++	cpy.Signature = nil
++	unsigned := NewTx(cpy)
++	h := PQSigHash(unsigned, chainID)
++	sig := make([]byte, PQTxSignatureSize)
++	if err := mldsa44.SignTo(sk, h[:], pqTxContext, false, sig); err != nil {
++		return nil, err
++	}
++	cpy.Signature = sig
++	return NewTx(cpy), nil
++}
++
++// pqSigner adds PQ transactions to any other signer. It is what MakeSigner and
++// LatestSigner return once XDPoS.PQTxBlock is (or will be) active.
++type pqSigner struct {
++	Signer
++	chainId *big.Int
++}
++
++// NewPQSigner wraps inner so that it also accepts PQ transactions.
++func NewPQSigner(inner Signer, chainID *big.Int) Signer {
++	if _, ok := inner.(pqSigner); ok {
++		return inner
++	}
++	return pqSigner{Signer: inner, chainId: new(big.Int).Set(chainID)}
++}
++
++func (s pqSigner) Sender(tx *Transaction) (common.Address, error) {
++	if tx.Type() == PQTxType {
++		return pqSender(tx, s.chainId)
++	}
++	return s.Signer.Sender(tx)
++}
++
++func (s pqSigner) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big.Int, err error) {
++	if tx.Type() == PQTxType {
++		return nil, nil, nil, errors.New("pq transaction: sign with types.SignPQTx, not an ECDSA signature")
++	}
++	return s.Signer.SignatureValues(tx, sig)
++}
++
++func (s pqSigner) Hash(tx *Transaction) common.Hash {
++	if tx.Type() == PQTxType {
++		return PQSigHash(tx, s.chainId)
++	}
++	return s.Signer.Hash(tx)
++}
++
++func (s pqSigner) ChainID() *big.Int { return s.chainId }
++
++func (s pqSigner) Equal(s2 Signer) bool {
++	x, ok := s2.(pqSigner)
++	return ok && x.chainId.Cmp(s.chainId) == 0 && s.Signer.Equal(x.Signer)
++}
+diff --git a/core/types/tx_pq_test.go b/core/types/tx_pq_test.go
+new file mode 100755
+index 000000000..c122890ff
+--- /dev/null
++++ b/core/types/tx_pq_test.go
+@@ -0,0 +1,189 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package types
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++)
++
++func pqTestKey(t testing.TB, b byte) *mldsa44.PrivateKey {
++	t.Helper()
++	var seed [32]byte
++	seed[0] = b
++	_, sk := mldsa44.NewKeyFromSeed(&seed)
++	return sk
++}
++
++func pqTestTx(t testing.TB, chainID *big.Int, sk *mldsa44.PrivateKey) *Transaction {
++	t.Helper()
++	to := common.HexToAddress("0x00000000000000000000000000000000000000aa")
++	tx, err := SignPQTx(NewTx(&PQTx{
++		Nonce: 7, GasPrice: big.NewInt(250_000_000), Gas: 200_000, To: &to,
++		Value: big.NewInt(1e18), Data: []byte{0xde, 0xad},
++		AccessList: AccessList{{Address: to, StorageKeys: []common.Hash{{1}}}},
++	}), chainID, sk)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return tx
++}
++
++func TestPQTxSignAndSender(t *testing.T) {
++	chainID := big.NewInt(20250)
++	sk := pqTestKey(t, 1)
++	tx := pqTestTx(t, chainID, sk)
++	signer := NewPQSigner(NewPragueSigner(chainID), chainID)
++	from, err := Sender(signer, tx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pk, _ := sk.Public().(*mldsa44.PublicKey).MarshalBinary()
++	if from != PQAddress(pk) {
++		t.Fatalf("sender %x, want PQ address %x", from, PQAddress(pk))
++	}
++	if tx.Type() != PQTxType || len(tx.PQPublicKey()) != PQTxPublicKeySize || len(tx.PQSignature()) != PQTxSignatureSize {
++		t.Fatal("unexpected type or sizes")
++	}
++	if v, r, s := tx.RawSignatureValues(); v.Sign() != 0 || r.Sign() != 0 || s.Sign() != 0 {
++		t.Fatal("PQ tx must report zero ECDSA values")
++	}
++}
++
++// A PQ address is not the address an ECDSA key with the same bytes would get.
++func TestPQAddressDomainSeparated(t *testing.T) {
++	pk, _ := pqTestKey(t, 2).Public().(*mldsa44.PublicKey).MarshalBinary()
++	plain := common.BytesToAddress(crypto.Keccak256(pk)[12:])
++	if PQAddress(pk) == plain {
++		t.Fatal("PQ address equals undomained keccak address")
++	}
++}
++
++// Every way of tampering with a signed PQ transaction must be rejected.
++func TestPQTxTamperingRejected(t *testing.T) {
++	chainID := big.NewInt(20250)
++	signer := NewPQSigner(NewPragueSigner(chainID), chainID)
++	other, _ := pqTestKey(t, 9).Public().(*mldsa44.PublicKey).MarshalBinary()
++	mutate := map[string]func(p *PQTx){
++		"nonce":         func(p *PQTx) { p.Nonce++ },
++		"gas price":     func(p *PQTx) { p.GasPrice = big.NewInt(1) },
++		"gas":           func(p *PQTx) { p.Gas++ },
++		"to":            func(p *PQTx) { a := common.HexToAddress("0xbb"); p.To = &a },
++		"to removed":    func(p *PQTx) { p.To = nil },
++		"value":         func(p *PQTx) { p.Value = new(big.Int).Add(p.Value, big.NewInt(1)) },
++		"data":          func(p *PQTx) { p.Data = []byte{0xbe, 0xef} },
++		"access list":   func(p *PQTx) { p.AccessList = nil },
++		"chain id":      func(p *PQTx) { p.ChainID = big.NewInt(20251) },
++		"signature bit": func(p *PQTx) { p.Signature[100] ^= 1 },
++		"signature cut": func(p *PQTx) { p.Signature = p.Signature[:len(p.Signature)-1] },
++		"no signature":  func(p *PQTx) { p.Signature = nil },
++		"public key bit": func(p *PQTx) {
++			p.PubKey[5] ^= 1
++		},
++		"other public key": func(p *PQTx) { p.PubKey = common.CopyBytes(other) },
++		"short key":        func(p *PQTx) { p.PubKey = p.PubKey[:100] },
++	}
++	for name, m := range mutate {
++		t.Run(name, func(t *testing.T) {
++			tx := pqTestTx(t, chainID, pqTestKey(t, 1))
++			p := tx.inner.copy().(*PQTx)
++			m(p)
++			if _, err := Sender(signer, NewTx(p)); err == nil {
++				t.Fatalf("tampered (%s) PQ transaction accepted", name)
++			}
++		})
++	}
++}
++
++// Without XDPoS.PQTxBlock, or before it, a PQ transaction has no valid sender.
++func TestPQTxNeedsFork(t *testing.T) {
++	chainID := big.NewInt(20250)
++	tx := pqTestTx(t, chainID, pqTestKey(t, 1))
++	cfg := &params.ChainConfig{ChainID: chainID, HomesteadBlock: common.Big0, EIP155Block: common.Big0,
++		EIP1559Block: common.Big0, XDPoS: &params.XDPoSConfig{Epoch: 900, Gap: 450, PQTxBlock: big.NewInt(100)}}
++	if _, err := Sender(MakeSigner(cfg, big.NewInt(99)), tx); !errors.Is(err, ErrTxTypeNotSupported) {
++		t.Fatalf("before PQTxBlock: err %v, want ErrTxTypeNotSupported", err)
++	}
++	if _, err := Sender(MakeSigner(cfg, big.NewInt(100)), tx); err != nil {
++		t.Fatalf("at PQTxBlock: %v", err)
++	}
++	cfg.XDPoS.PQTxBlock = nil
++	if _, err := Sender(MakeSigner(cfg, big.NewInt(1000)), tx); err == nil {
++		t.Fatal("PQ tx accepted with PQTxBlock unset")
++	}
++}
++
++func TestPQTxEncodingRoundTrip(t *testing.T) {
++	chainID := big.NewInt(20250)
++	tx := pqTestTx(t, chainID, pqTestKey(t, 1))
++	raw, err := tx.MarshalBinary()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if raw[0] != PQTxType {
++		t.Fatalf("type byte %x", raw[0])
++	}
++	var dec Transaction
++	if err := dec.UnmarshalBinary(raw); err != nil {
++		t.Fatal(err)
++	}
++	if dec.Hash() != tx.Hash() {
++		t.Fatal("binary round trip changed the hash")
++	}
++	js, err := json.Marshal(tx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var dj Transaction
++	if err := json.Unmarshal(js, &dj); err != nil {
++		t.Fatal(err)
++	}
++	if dj.Hash() != tx.Hash() || !bytes.Equal(dj.PQSignature(), tx.PQSignature()) {
++		t.Fatal("JSON round trip changed the transaction")
++	}
++	signer := NewPQSigner(NewPragueSigner(chainID), chainID)
++	if _, err := Sender(signer, &dec); err != nil {
++		t.Fatalf("decoded tx: %v", err)
++	}
++}
++
++// The receipt of a PQ transaction encodes and decodes like other typed receipts.
++func TestPQReceiptRoundTrip(t *testing.T) {
++	r := &Receipt{Type: PQTxType, Status: ReceiptStatusSuccessful, CumulativeGasUsed: 93_000, Logs: []*Log{}}
++	b, err := r.MarshalBinary()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var d Receipt
++	if err := d.UnmarshalBinary(b); err != nil {
++		t.Fatal(err)
++	}
++	if d.Type != PQTxType || d.CumulativeGasUsed != 93_000 {
++		t.Fatalf("decoded %+v", d)
++	}
++}
++
++// A PQ transaction signature is bound to its context: it is not a valid
++// signature of the same hash under the consensus-vote context.
++func TestPQTxContextSeparated(t *testing.T) {
++	chainID := big.NewInt(20250)
++	sk := pqTestKey(t, 1)
++	tx := pqTestTx(t, chainID, sk)
++	h := PQSigHash(tx, chainID)
++	pk := sk.Public().(*mldsa44.PublicKey)
++	if !mldsa44.Verify(pk, h[:], []byte("XDC-PQ-TX"), tx.PQSignature()) {
++		t.Fatal("signature does not verify under its own context")
++	}
++	if mldsa44.Verify(pk, h[:], []byte("XDPoS2-VOTE:20250"), tx.PQSignature()) || mldsa44.Verify(pk, h[:], nil, tx.PQSignature()) {
++		t.Fatal("transaction signature verifies under another context")
++	}
++}
+diff --git a/core/vm/contracts.go b/core/vm/contracts.go
+index 940a77d0c..39466b635 100644
+--- a/core/vm/contracts.go
++++ b/core/vm/contracts.go
+@@ -216,6 +216,13 @@ func init() {
+ }
+ 
+ func activePrecompiledContracts(rules params.Rules) PrecompiledContracts {
++	if rules.IsPQTx {
++		return withPQ(basePrecompiledContracts(rules)).contracts
++	}
++	return basePrecompiledContracts(rules)
++}
++
++func basePrecompiledContracts(rules params.Rules) PrecompiledContracts {
+ 	switch {
+ 	case rules.IsOsaka:
+ 		return PrecompiledContractsOsaka
+@@ -241,6 +248,9 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
+ 
+ // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
+ func ActivePrecompiles(rules params.Rules) []common.Address {
++	if rules.IsPQTx {
++		return withPQ(basePrecompiledContracts(rules)).addresses
++	}
+ 	switch {
+ 	case rules.IsOsaka:
+ 		return PrecompiledAddressesOsaka
+diff --git a/core/vm/contracts_pq.go b/core/vm/contracts_pq.go
+new file mode 100755
+index 000000000..266d3ddcb
+--- /dev/null
++++ b/core/vm/contracts_pq.go
+@@ -0,0 +1,148 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package vm
++
++import (
++	"maps"
++	"reflect"
++	"sync"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
++	"github.com/cloudflare/circl/sign/slhdsa"
++)
++
++// Post-quantum signature verification precompiles, active from XDPoS.PQTxBlock.
++//
++// Every one takes input pk || sig || msg (message of any length), verifies in
++// FIPS 204 / FIPS 205 pure mode with an empty context, and returns 32 bytes:
++// 1 for a valid signature, 0 for anything else. It never reverts. Gas is
++// base + 6 per 32-byte word of message, charged before verification.
++//
++// 0x0113 (ML-DSA-65) and 0x0115 (SLH-DSA-SHA2-128s) use the addresses, input
++// format and base gas of the Polygon Bor / xOne devnet precompiles, so a contract
++// written for those runs unchanged. 0x0120 (ML-DSA-44, the scheme of XDC PQ
++// transactions and consensus) is XDC's own.
++var (
++	PQVerifyMLDSA44Address = common.BytesToAddress([]byte{0x01, 0x20})
++	PQVerifyMLDSA65Address = common.BytesToAddress([]byte{0x01, 0x13})
++	PQVerifySLHDSAAddress  = common.BytesToAddress([]byte{0x01, 0x15})
++)
++
++// PrecompiledContractsPQ are added to the active set from XDPoS.PQTxBlock.
++var PrecompiledContractsPQ = PrecompiledContracts{
++	PQVerifyMLDSA44Address: &pqVerifyMLDSA44{},
++	PQVerifyMLDSA65Address: &pqVerifyMLDSA65{},
++	PQVerifySLHDSAAddress:  &pqVerifySLHDSA{},
++}
++
++func pqVerifyGas(base uint64, inputLen, fixed int) uint64 {
++	msg := 0
++	if inputLen > fixed {
++		msg = inputLen - fixed
++	}
++	return base + params.PQVerifyPerWordGas*uint64((msg+31)/32)
++}
++
++func pqResult(ok bool) []byte {
++	out := make([]byte, 32)
++	if ok {
++		out[31] = 1
++	}
++	return out
++}
++
++type pqVerifyMLDSA44 struct{}
++
++func (c *pqVerifyMLDSA44) RequiredGas(input []byte) uint64 {
++	return pqVerifyGas(params.PQVerifyMLDSA44Gas, len(input), mldsa44.PublicKeySize+mldsa44.SignatureSize)
++}
++
++func (c *pqVerifyMLDSA44) Run(input []byte) ([]byte, error) {
++	const pkLen, sigLen = mldsa44.PublicKeySize, mldsa44.SignatureSize
++	if len(input) < pkLen+sigLen {
++		return pqResult(false), nil
++	}
++	var pk mldsa44.PublicKey
++	if err := pk.UnmarshalBinary(input[:pkLen]); err != nil {
++		return pqResult(false), nil
++	}
++	return pqResult(mldsa44.Verify(&pk, input[pkLen+sigLen:], nil, input[pkLen:pkLen+sigLen])), nil
++}
++
++func (c *pqVerifyMLDSA44) Name() string { return "PQVERIFY_MLDSA44" }
++
++type pqVerifyMLDSA65 struct{}
++
++func (c *pqVerifyMLDSA65) RequiredGas(input []byte) uint64 {
++	return pqVerifyGas(params.PQVerifyMLDSA65Gas, len(input), mldsa65.PublicKeySize+mldsa65.SignatureSize)
++}
++
++func (c *pqVerifyMLDSA65) Run(input []byte) ([]byte, error) {
++	const pkLen, sigLen = mldsa65.PublicKeySize, mldsa65.SignatureSize
++	if len(input) < pkLen+sigLen {
++		return pqResult(false), nil
++	}
++	var pk mldsa65.PublicKey
++	if err := pk.UnmarshalBinary(input[:pkLen]); err != nil {
++		return pqResult(false), nil
++	}
++	return pqResult(mldsa65.Verify(&pk, input[pkLen+sigLen:], nil, input[pkLen:pkLen+sigLen])), nil
++}
++
++func (c *pqVerifyMLDSA65) Name() string { return "PQVERIFY_MLDSA65" }
++
++// SLH-DSA-SHA2-128s sizes (FIPS 205): n = 16.
++const (
++	slhdsa128sPublicKeySize = 32
++	slhdsa128sSignatureSize = 7856
++)
++
++type pqVerifySLHDSA struct{}
++
++func (c *pqVerifySLHDSA) RequiredGas(input []byte) uint64 {
++	return pqVerifyGas(params.PQVerifySLHDSAGas, len(input), slhdsa128sPublicKeySize+slhdsa128sSignatureSize)
++}
++
++func (c *pqVerifySLHDSA) Run(input []byte) ([]byte, error) {
++	const pkLen, sigLen = slhdsa128sPublicKeySize, slhdsa128sSignatureSize
++	if len(input) < pkLen+sigLen {
++		return pqResult(false), nil
++	}
++	pk := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
++	if err := pk.UnmarshalBinary(input[:pkLen]); err != nil {
++		return pqResult(false), nil
++	}
++	ok := slhdsa.Verify(&pk, slhdsa.NewMessage(input[pkLen+sigLen:]), input[pkLen:pkLen+sigLen], nil)
++	return pqResult(ok), nil
++}
++
++func (c *pqVerifySLHDSA) Name() string { return "PQVERIFY_SLHDSA_SHA2_128S" }
++
++// withPQ returns base plus the PQ precompiles. Results are cached per base set,
++// because the EVM looks up its precompile set for every new EVM.
++var pqSets sync.Map // base map pointer -> pqSet
++
++type pqSet struct {
++	contracts PrecompiledContracts
++	addresses []common.Address
++}
++
++func withPQ(base PrecompiledContracts) pqSet {
++	key := reflect.ValueOf(base).Pointer()
++	if v, ok := pqSets.Load(key); ok {
++		return v.(pqSet)
++	}
++	merged := maps.Clone(base)
++	maps.Copy(merged, PrecompiledContractsPQ)
++	addrs := make([]common.Address, 0, len(merged))
++	for a := range merged {
++		addrs = append(addrs, a)
++	}
++	s := pqSet{contracts: merged, addresses: addrs}
++	v, _ := pqSets.LoadOrStore(key, s)
++	return v.(pqSet)
++}
+diff --git a/core/vm/contracts_pq_test.go b/core/vm/contracts_pq_test.go
+new file mode 100755
+index 000000000..5b9a4a4a2
+--- /dev/null
++++ b/core/vm/contracts_pq_test.go
+@@ -0,0 +1,164 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package vm
++
++import (
++	"bytes"
++	"crypto/rand"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/params"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa44"
++	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
++	"github.com/cloudflare/circl/sign/slhdsa"
++)
++
++type pqCase struct {
++	name  string
++	p     PrecompiledContract
++	input []byte // valid pk || sig || msg
++	pkLen int
++	sgLen int
++	base  uint64
++}
++
++func pqCases(t *testing.T) []pqCase {
++	msg := []byte("a message any contract wants checked, 64 bytes long............")
++
++	var seed [32]byte
++	seed[0] = 1
++	pk44, sk44 := mldsa44.NewKeyFromSeed(&seed)
++	sig44 := make([]byte, mldsa44.SignatureSize)
++	if err := mldsa44.SignTo(sk44, msg, nil, false, sig44); err != nil {
++		t.Fatal(err)
++	}
++	pk44b, _ := pk44.MarshalBinary()
++
++	pk65, sk65 := mldsa65.NewKeyFromSeed(&seed)
++	sig65 := make([]byte, mldsa65.SignatureSize)
++	if err := mldsa65.SignTo(sk65, msg, nil, false, sig65); err != nil {
++		t.Fatal(err)
++	}
++	pk65b, _ := pk65.MarshalBinary()
++
++	pkS, skS, err := slhdsa.GenerateKey(rand.Reader, slhdsa.SHA2_128s)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sigS, err := slhdsa.SignDeterministic(&skS, slhdsa.NewMessage(msg), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pkSb, _ := pkS.MarshalBinary()
++
++	cat := func(a ...[]byte) []byte { return bytes.Join(a, nil) }
++	return []pqCase{
++		{"ML-DSA-44 0x0120", &pqVerifyMLDSA44{}, cat(pk44b, sig44, msg), len(pk44b), len(sig44), params.PQVerifyMLDSA44Gas},
++		{"ML-DSA-65 0x0113", &pqVerifyMLDSA65{}, cat(pk65b, sig65, msg), len(pk65b), len(sig65), params.PQVerifyMLDSA65Gas},
++		{"SLH-DSA-SHA2-128s 0x0115", &pqVerifySLHDSA{}, cat(pkSb, sigS, msg), len(pkSb), len(sigS), params.PQVerifySLHDSAGas},
++	}
++}
++
++func run(t *testing.T, p PrecompiledContract, in []byte) byte {
++	t.Helper()
++	out, err := p.Run(in)
++	if err != nil {
++		t.Fatalf("precompile returned an error (must never revert): %v", err)
++	}
++	if len(out) != 32 || !bytes.Equal(out[:31], make([]byte, 31)) || out[31] > 1 {
++		t.Fatalf("output %x is not a 32-byte 0 or 1", out)
++	}
++	return out[31]
++}
++
++func TestPQPrecompilesValidAndTampered(t *testing.T) {
++	for _, c := range pqCases(t) {
++		t.Run(c.name, func(t *testing.T) {
++			if run(t, c.p, c.input) != 1 {
++				t.Fatal("valid signature rejected")
++			}
++			flip := func(i int) []byte { b := bytes.Clone(c.input); b[i] ^= 1; return b }
++			tampered := map[string][]byte{
++				"public key bit":     flip(3),
++				"signature bit":      flip(c.pkLen + 40),
++				"last signature bit": flip(c.pkLen + c.sgLen - 1),
++				"message bit":        flip(c.pkLen + c.sgLen + 2),
++				"message appended":   append(bytes.Clone(c.input), 0),
++				"message cut":        c.input[:len(c.input)-1],
++				"signature only":     c.input[c.pkLen : c.pkLen+c.sgLen],
++				"too short":          c.input[:c.pkLen+c.sgLen-1],
++				"empty":              nil,
++				"all zero":           make([]byte, len(c.input)),
++			}
++			for name, in := range tampered {
++				if run(t, c.p, in) != 0 {
++					t.Errorf("%s: tampered input accepted", name)
++				}
++			}
++		})
++	}
++}
++
++// The precompiles verify with an empty context (Bor / xOne format): a signature
++// made under any other context, such as a consensus vote's, does not verify.
++func TestPQPrecompileContextBound(t *testing.T) {
++	var seed [32]byte
++	seed[0] = 2
++	pk, sk := mldsa44.NewKeyFromSeed(&seed)
++	pkb, _ := pk.MarshalBinary()
++	msg := make([]byte, 32)
++	sig := make([]byte, mldsa44.SignatureSize)
++	if err := mldsa44.SignTo(sk, msg, []byte("XDPoS2-VOTE:20250"), false, sig); err != nil {
++		t.Fatal(err)
++	}
++	if run(t, &pqVerifyMLDSA44{}, bytes.Join([][]byte{pkb, sig, msg}, nil)) != 0 {
++		t.Fatal("signature with a non-empty context accepted")
++	}
++}
++
++func TestPQPrecompileGas(t *testing.T) {
++	for _, c := range pqCases(t) {
++		fixed := c.pkLen + c.sgLen
++		for _, n := range []int{0, 1, 32, 33, 64, 1000} {
++			in := make([]byte, fixed+n)
++			want := c.base + params.PQVerifyPerWordGas*uint64((n+31)/32)
++			if got := c.p.RequiredGas(in); got != want {
++				t.Errorf("%s msg %d: gas %d, want %d", c.name, n, got, want)
++			}
++		}
++		if got := c.p.RequiredGas(nil); got != c.base {
++			t.Errorf("%s empty input: gas %d, want base %d", c.name, got, c.base)
++		}
++	}
++}
++
++func TestPQPrecompilesActiveOnlyWithFork(t *testing.T) {
++	want := map[string]common.Address{
++		"0x0000000000000000000000000000000000000120": PQVerifyMLDSA44Address,
++		"0x0000000000000000000000000000000000000113": PQVerifyMLDSA65Address,
++		"0x0000000000000000000000000000000000000115": PQVerifySLHDSAAddress,
++	}
++	for hex, a := range want {
++		if a != common.HexToAddress(hex) {
++			t.Fatalf("precompile address %x, want %s", a, hex)
++		}
++	}
++	for _, rules := range []params.Rules{{IsPrague: true}, {IsEIP1559: true}, {IsIstanbul: true}} {
++		off := activePrecompiledContracts(rules)
++		rules.IsPQTx = true
++		on := activePrecompiledContracts(rules)
++		for _, a := range want {
++			if off[a] != nil {
++				t.Errorf("%+v: %x active without PQTxBlock", rules, a)
++			}
++			if on[a] == nil {
++				t.Errorf("%+v: %x missing with PQTxBlock", rules, a)
++			}
++		}
++		if len(on) != len(off)+3 || len(ActivePrecompiles(rules)) != len(on) {
++			t.Errorf("%+v: PQ set %d, base %d, addresses %d", rules, len(on), len(off), len(ActivePrecompiles(rules)))
++		}
 +	}
 +}
 diff --git a/crypto/pqsig/keyfile.go b/crypto/pqsig/keyfile.go
@@ -3322,6 +4354,33 @@ index a452728f6..caea13e05 100644
  github.com/cloudflare/cloudflare-go v0.117.0 h1:y00E0XCvxuZGplL+gkoMRIhWpfNqIgyBFS6UUWC4s0c=
  github.com/cloudflare/cloudflare-go v0.117.0/go.mod h1:Ds6urDwn/TF2uIU24mu7H91xkKP8gSAHxQ44DSZgVmU=
  github.com/consensys/gnark-crypto v0.18.1 h1:RyLV6UhPRoYYzaFnPQA4qK3DyuDgkTgskDdoGqFt3fI=
+diff --git a/internal/ethapi/api.go b/internal/ethapi/api.go
+index e4598b02f..661776cd0 100644
+--- a/internal/ethapi/api.go
++++ b/internal/ethapi/api.go
+@@ -1569,6 +1569,8 @@ type RPCTransaction struct {
+ 	R                 *hexutil.Big                 `json:"r"`
+ 	S                 *hexutil.Big                 `json:"s"`
+ 	YParity           *hexutil.Uint64              `json:"yParity,omitempty"`
++	PubKey            hexutil.Bytes                `json:"pubKey,omitempty"`      // PQ transactions: ML-DSA-44 public key
++	PQSignature       hexutil.Bytes                `json:"pqSignature,omitempty"` // PQ transactions: ML-DSA-44 signature
+ }
+ 
+ // newRPCTransaction returns a transaction that will serialize to the RPC
+@@ -1627,6 +1629,13 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
+ 			result.GasPrice = (*hexutil.Big)(tx.GasFeeCap())
+ 		}
+ 
++	case types.PQTxType:
++		al := tx.AccessList()
++		result.Accesses = &al
++		result.ChainID = (*hexutil.Big)(tx.ChainId())
++		result.PubKey = tx.PQPublicKey()
++		result.PQSignature = tx.PQSignature()
++
+ 	case types.SetCodeTxType:
+ 		al := tx.AccessList()
+ 		yparity := hexutil.Uint64(v.Sign())
 diff --git a/miner/block_author_test.go b/miner/block_author_test.go
 new file mode 100644
 index 000000000..01bf1b717
@@ -3404,18 +4463,19 @@ index 5f3e135d1..bdedd8fb0 100644
 +	return &author
 +}
 diff --git a/params/config.go b/params/config.go
-index aae70b71f..65a590aec 100644
+index aae70b71f..431aa6df9 100644
 --- a/params/config.go
 +++ b/params/config.go
-@@ -434,6 +434,7 @@ func chainConfigSemanticXDPoSEqual(a, b *XDPoSConfig) bool {
+@@ -434,6 +434,8 @@ func chainConfigSemanticXDPoSEqual(a, b *XDPoSConfig) bool {
  		a.FoundationWalletAddr == b.FoundationWalletAddr &&
  		a.MaxMasternodesV2 == b.MaxMasternodesV2 &&
  		a.SkipV1Validation == b.SkipV1Validation &&
 +		bigEqualNil(a.PQConsensusBlock, b.PQConsensusBlock) &&
++		bigEqualNil(a.PQTxBlock, b.PQTxBlock) &&
  		chainConfigSemanticV2Equal(a.V2, b.V2)
  }
  
-@@ -795,6 +796,9 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
+@@ -795,6 +797,9 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
  			if err := CheckSwitchBlockAlignment(c.XDPoS.V2.SwitchBlock, c.XDPoS.Epoch); err != nil {
  				return fmt.Errorf("invalid chain config: %w", err)
  			}
@@ -3426,24 +4486,46 @@ index aae70b71f..65a590aec 100644
  	}
  	return nil
 diff --git a/params/config_compat.go b/params/config_compat.go
-index c5407e597..027258346 100644
+index c5407e597..0a6fcdcd2 100644
 --- a/params/config_compat.go
 +++ b/params/config_compat.go
-@@ -150,6 +150,9 @@ func checkXDPoSCompatible(stored, newcfg *XDPoSConfig, head *big.Int, xdposRound
+@@ -150,6 +150,12 @@ func checkXDPoSCompatible(stored, newcfg *XDPoSConfig, head *big.Int, xdposRound
  	if stored.SkipV1Validation != newcfg.SkipV1Validation {
  		return newCompatError("XDPoS.SkipV1Validation", xdposCompatBlock(stored), xdposCompatBlock(newcfg))
  	}
 +	if isForkIncompatible(stored.PQConsensusBlock, newcfg.PQConsensusBlock, head) {
 +		return newCompatError("XDPoS.PQConsensusBlock", stored.PQConsensusBlock, newcfg.PQConsensusBlock)
 +	}
++	if isForkIncompatible(stored.PQTxBlock, newcfg.PQTxBlock, head) {
++		return newCompatError("XDPoS.PQTxBlock", stored.PQTxBlock, newcfg.PQTxBlock)
++	}
  	if stored.V2 == nil || newcfg.V2 == nil {
  		if stored.V2 == newcfg.V2 {
  			return nil
+diff --git a/params/config_forks.go b/params/config_forks.go
+index 6494b3285..0efeef743 100644
+--- a/params/config_forks.go
++++ b/params/config_forks.go
+@@ -274,6 +274,7 @@ type Rules struct {
+ 	IsXDCxDisable    bool
+ 	IsEIP1559        bool
+ 	IsCancun         bool
++	IsPQTx           bool // XDPoS.PQTxBlock: PQ transactions and PQ verify precompiles
+ 	IsPrague         bool
+ 	IsOsaka          bool
+ 	IsAmsterdam      bool
+@@ -314,5 +315,6 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
+ 		IsPrague:         c.IsPrague(num),
+ 		IsOsaka:          c.IsOsaka(num),
+ 		IsAmsterdam:      c.IsAmsterdam(num),
++		IsPQTx:           c.IsPQTx(num),
+ 	}
+ }
 diff --git a/params/config_xdpos.go b/params/config_xdpos.go
-index 2f1c701be..c9eac7ab1 100644
+index 2f1c701be..053a908a9 100644
 --- a/params/config_xdpos.go
 +++ b/params/config_xdpos.go
-@@ -52,6 +52,12 @@ type XDPoSConfig struct {
+@@ -52,6 +52,18 @@ type XDPoSConfig struct {
  	SkipV1Validation     bool           //Skip Block Validation for testing purpose, V1 consensus only
  	V2                   *V2            `json:"v2"`
  
@@ -3453,36 +4535,47 @@ index 2f1c701be..c9eac7ab1 100644
 +	// of ECDSA; so is the epoch the gap block's snapshot feeds. Nil disables it.
 +	PQConsensusBlock *big.Int `json:"pqConsensusBlock,omitempty"`
 +
++	// PQTxBlock enables post-quantum accounts: PQ transactions (type 0x50, signed
++	// with ML-DSA-44, sender = PQ address of the key) and the PQ signature verify
++	// precompiles (0x0113, 0x0115, 0x0120). Independent of PQConsensusBlock. Nil
++	// disables it.
++	PQTxBlock *big.Int `json:"pqTxBlock,omitempty"`
++
  	json jsonFieldPresence `json:"-"`
  }
  
-@@ -73,6 +79,7 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
+@@ -73,6 +85,8 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
  		LegacyFoudationWalletAddr common.Address `json:"foudationWalletAddr"`
  		SkipV1Validation          bool           `json:"SkipV1Validation"`
  		V2                        *V2            `json:"v2"`
 +		PQConsensusBlock          *big.Int       `json:"pqConsensusBlock"`
++		PQTxBlock                 *big.Int       `json:"pqTxBlock"`
  	}
  	var decoded xdpJSON
  	if err := json.Unmarshal(data, &decoded); err != nil {
-@@ -91,6 +98,7 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
+@@ -91,6 +105,8 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
  	}
  	c.SkipV1Validation = decoded.SkipV1Validation
  	c.V2 = decoded.V2
 +	c.PQConsensusBlock = decoded.PQConsensusBlock
++	c.PQTxBlock = decoded.PQTxBlock
  	c.json.capture(raw)
  
  	return nil
-@@ -363,6 +371,9 @@ func (c *XDPoSConfig) Clone() *XDPoSConfig {
+@@ -363,6 +379,12 @@ func (c *XDPoSConfig) Clone() *XDPoSConfig {
  	}
  	clone := *c
  	clone.V2 = c.V2.Clone()
 +	if c.PQConsensusBlock != nil {
 +		clone.PQConsensusBlock = new(big.Int).Set(c.PQConsensusBlock)
 +	}
++	if c.PQTxBlock != nil {
++		clone.PQTxBlock = new(big.Int).Set(c.PQTxBlock)
++	}
  	clone.json = c.json.clone()
  	return &clone
  }
-@@ -407,6 +418,10 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
+@@ -407,6 +429,10 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
  		log.Warn("[XDPoSConfigEqual] SkipV1Validation mismatch", "a.SkipV1Validation", a.SkipV1Validation, "b.SkipV1Validation", b.SkipV1Validation)
  		return false
  	}
@@ -3493,7 +4586,7 @@ index 2f1c701be..c9eac7ab1 100644
  	return V2Equal(a.V2, b.V2)
  }
  
-@@ -489,7 +504,7 @@ func (c *XDPoSConfig) String() string {
+@@ -489,7 +515,7 @@ func (c *XDPoSConfig) String() string {
  		return "XDPoSConfig: <nil>"
  	}
  
@@ -3502,7 +4595,7 @@ index 2f1c701be..c9eac7ab1 100644
  }
  
  // Description returns a human-readable description of XDPoSConfig
-@@ -509,6 +524,9 @@ func (c *XDPoSConfig) Description(indent int) string {
+@@ -509,6 +535,9 @@ func (c *XDPoSConfig) Description(indent int) string {
  	banner += fmt.Sprintf("%s- MaxMasternodesV2: %v\n", prefix, c.MaxMasternodesV2)
  	banner += fmt.Sprintf("%s- FoundationWalletAddr: %v\n", prefix, c.FoundationWalletAddr.Hex())
  	banner += fmt.Sprintf("%s- SkipV1Validation: %v\n", prefix, c.SkipV1Validation)
@@ -3514,10 +4607,10 @@ index 2f1c701be..c9eac7ab1 100644
  }
 diff --git a/params/config_xdpos_pq.go b/params/config_xdpos_pq.go
 new file mode 100644
-index 000000000..4c8cbbb62
+index 000000000..847d71fc5
 --- /dev/null
 +++ b/params/config_xdpos_pq.go
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,89 @@
 +// Copyright 2026 The XDPoSChain Authors
 +// This file is part of the XDPoSChain library.
 +//
@@ -3601,6 +4694,12 @@ index 000000000..4c8cbbb62
 +	}
 +	return a.Cmp(b) == 0
 +}
++
++// IsPQTx reports whether post-quantum accounts (PQ transactions and the PQ
++// verify precompiles) are active at block num.
++func (c *ChainConfig) IsPQTx(num *big.Int) bool {
++	return c != nil && c.XDPoS != nil && c.XDPoS.PQTxBlock != nil && isForked(c.XDPoS.PQTxBlock, num)
++}
 diff --git a/params/config_xdpos_pq_test.go b/params/config_xdpos_pq_test.go
 new file mode 100644
 index 000000000..8159d4d9d
@@ -3671,3 +4770,27 @@ index 000000000..8159d4d9d
 +		t.Fatal("equal configs compare unequal")
 +	}
 +}
+diff --git a/params/protocol_params_pq.go b/params/protocol_params_pq.go
+new file mode 100755
+index 000000000..293609189
+--- /dev/null
++++ b/params/protocol_params_pq.go
+@@ -0,0 +1,18 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package params
++
++// Gas of post-quantum transactions and verify precompiles (XDPoS.PQTxBlock).
++// Devnet values, to be benchmarked on producer-class hardware before any mainnet use.
++const (
++	// TxPQGas is added to the intrinsic gas of a PQ transaction: the 3,732 bytes of
++	// ML-DSA-44 public key and signature at the non-zero calldata rate (16 gas per
++	// byte, 59,712) plus one ML-DSA-44 verification (12,000), rounded up.
++	TxPQGas uint64 = 72000
++
++	PQVerifyMLDSA44Gas uint64 = 12000 // 0x0120, ML-DSA-44
++	PQVerifyMLDSA65Gas uint64 = 16000 // 0x0113, ML-DSA-65 (Bor / xOne value)
++	PQVerifySLHDSAGas  uint64 = 60000 // 0x0115, SLH-DSA-SHA2-128s (Bor / xOne value)
++	PQVerifyPerWordGas uint64 = 6     // per 32-byte word of message
++)

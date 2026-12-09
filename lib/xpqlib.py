@@ -101,21 +101,35 @@ def cmd_status(*nodes):
 
 # ---- transactions (sent from an unlocked account on the given RPC) --------
 
-def send(url, frm, label, to, data, value=0, gas=1_000_000):
-    tx = {"from": frm, "to": to, "data": data, "gas": hex(gas), "gasPrice": rpc(url, "eth_gasPrice")}
-    if value:
-        tx["value"] = hex(value)
-    h = rpc(url, "eth_sendTransaction", [tx])
-    for _ in range(90):
-        rc = rpc(url, "eth_getTransactionReceipt", [h])
-        if rc:
-            ok = rc["status"] == "0x1"
-            print(f"  {label}: block {int(rc['blockNumber'], 16)} {'ok' if ok else 'REVERTED'}")
-            if not ok:
-                die(f"{label} reverted")
-            return
-        time.sleep(1)
-    die(f"{label}: no receipt after 90 s")
+def send(url, frm, label, to, data, value=0, gas=1_000_000, attempts=4):
+    """Send from an unlocked account and wait for the receipt. A masternode's own
+    automatic block-signing txs can take the same nonce and push ours out of the
+    pool, so a tx that vanishes is re-sent with a fresh nonce."""
+    for attempt in range(1, attempts + 1):
+        nonce = rpc(url, "eth_getTransactionCount", [frm, "pending"])
+        tx = {"from": frm, "to": to, "data": data, "gas": hex(gas),
+              "gasPrice": rpc(url, "eth_gasPrice"), "nonce": nonce}
+        if value:
+            tx["value"] = hex(value)
+        try:
+            h = rpc(url, "eth_sendTransaction", [tx])
+        except RuntimeError as e:
+            print(f"  {label}: send failed ({e}), attempt {attempt}/{attempts}")
+            time.sleep(3)
+            continue
+        for _ in range(60):
+            rc = rpc(url, "eth_getTransactionReceipt", [h])
+            if rc:
+                ok = rc["status"] == "0x1"
+                print(f"  {label}: block {int(rc['blockNumber'], 16)} {'ok' if ok else 'REVERTED'}")
+                if not ok:
+                    raise RuntimeError(f"{label} reverted")
+                return
+            if rpc(url, "eth_getTransactionByHash", [h]) is None:
+                break  # dropped from the pool: resend
+            time.sleep(1)
+        print(f"  {label}: no receipt, re-sending (attempt {attempt}/{attempts})")
+    raise RuntimeError(f"{label}: not mined after {attempts} attempts")
 
 
 def funder(url, frm):
@@ -140,6 +154,7 @@ def cmd_wait_registry(url, min_height="1810"):
 
 
 def cmd_register(url, regdata, frm=""):
+    """Register a PQ key. The sender must be the candidate itself or its owner."""
     send(url, funder(url, frm), "PQ key register", REGISTRY, regdata, gas=4_000_000)
 
 
@@ -164,6 +179,12 @@ def cmd_stake(url, candidate, regdata, frm=""):
         send(url, owner, "uploadKYC", VALIDATOR, data)
         send(url, owner, "propose", VALIDATOR, "0x01267951" + cand[2:].rjust(64, "0"), value=cap)
     send(url, owner, "PQ key register", REGISTRY, regdata, gas=4_000_000)
+
+
+def cmd_fund(url, frm, to, wei_hex):
+    """Plain value transfer from an unlocked ECDSA account (funding a PQ account)."""
+    send(url, norm(frm), f"fund {to}", to, "0x", value=int(wei_hex, 16), gas=21000)
+    print(f"  balance of {to}: {int(rpc(url, 'eth_getBalance', [to, 'latest']), 16) / 1e18} XDC")
 
 
 if __name__ == "__main__":
