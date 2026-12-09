@@ -3,6 +3,10 @@ pw.txt
 *.key
 pqkey.json
 keystore/
-n*/
+n[0-9]*/
 *.log
 bin/
+.xpq/
+explorer/run/
+# devnet-only keys of networks/local are public on purpose
+!networks/local/keys/*.key

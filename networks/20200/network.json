@@ -1,0 +1,7 @@
+{
+  "name": "PQ mixed-client devnet 20200",
+  "chainId": 20200,
+  "genesis": "../../devnets/20200/genesis.json",
+  "bootnodes": [],
+  "notes": "Runs on a private host. Public bootnodes are not published yet: pass --bootnodes from the operator."
+}
