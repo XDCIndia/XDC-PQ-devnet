@@ -6,12 +6,14 @@
 #
 # Downloads the repo to ~/xdc-pq-devnet (XPQ_DIR overrides), fetches Go if it is
 # missing or too old, builds the PQ XDC client, and with --up starts a local
-# 5-masternode PQ network. Needs git, curl and python3. Linux and macOS.
+# 5-masternode PQ network. Needs git, curl and python3. Linux and macOS;
+# on Windows use install.ps1 (PowerShell) or run this inside WSL.
 set -euo pipefail
 
 REPO_URL=${XPQ_REPO:-https://github.com/XDCIndia/XDC-PQ-devnet.git}
 DIR=${XPQ_DIR:-$HOME/xdc-pq-devnet}
 GO_VERSION=${XPQ_GO_VERSION:-1.26.11}
+ORIG_ARGS="$*"
 UP=0; UP_ARGS=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -26,7 +28,19 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { echo "install.sh: $*" >&2; exit 1; }
 
 for t in git curl python3; do command -v $t >/dev/null || die "$t is required (install it and re-run)"; done
-case "$(uname -s)" in Linux) OS=linux ;; Darwin) OS=darwin ;; *) die "Linux or macOS only (on Windows use WSL)" ;; esac
+case "$(uname -s)" in
+  Linux) OS=linux ;;
+  Darwin) OS=darwin ;;
+  MINGW*|MSYS*|CYGWIN*)
+    # Git Bash / MSYS on Windows: run the real installer inside WSL instead.
+    command -v wsl.exe >/dev/null || die "on Windows this needs WSL: run 'wsl --install -d Ubuntu' in an admin PowerShell"
+    distro=$(wsl.exe -l -q 2>/dev/null | tr -d '\000\r' | grep -E '^(Ubuntu|Debian)' | head -1)
+    [ -n "$distro" ] || die "no Ubuntu/Debian distribution in WSL: run 'wsl --install -d Ubuntu' in an admin PowerShell"
+    echo "install.sh: Windows detected, continuing inside WSL ($distro)"
+    exec wsl.exe -d "$distro" -- bash -lc "curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash -s -- $ORIG_ARGS"
+    ;;
+  *) die "unsupported OS $(uname -s): use Linux, macOS, or WSL on Windows" ;;
+esac
 case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; arm64|aarch64) ARCH=arm64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
 
 say "Getting XDC-PQ-devnet into $DIR"

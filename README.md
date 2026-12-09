@@ -13,7 +13,20 @@ curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install
 This downloads the repo to `~/xdc-pq-devnet`, fetches Go if needed, builds the PQ XDC client from
 the public [XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain) source plus
 `clients/xdposchain-pq.patch`, and starts a 5-masternode network (chain 20250, 1 s blocks).
-Needs git, curl and python3 on Linux or macOS (on Windows, use WSL).
+Needs git, curl and python3 on Linux or macOS.
+
+**Windows** (PowerShell; runs everything inside WSL and installs git/curl/python3 there if needed):
+
+```powershell
+irm https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.ps1 | iex
+# with options:
+$env:XPQ_ARGS = "--up"; irm https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.ps1 | iex
+```
+
+Do not paste the `curl … | bash` line into PowerShell: there `curl` is an alias of
+`Invoke-WebRequest`. Then run commands as `wsl -d Ubuntu -- bash -lc 'cd ~/xdc-pq-devnet && ./xpq status'`,
+or open a Linux shell with `wsl -d Ubuntu`. No WSL yet? In an administrator PowerShell:
+`wsl --install -d Ubuntu`, restart, open Ubuntu once, then run the installer.
 
 Leave out `--up` to only install. Explorer: `./xpq explorer start` (http://127.0.0.1:8090). Until
 [XDCIndia/dora](https://github.com/XDCIndia/dora) publishes release binaries it builds dora from
