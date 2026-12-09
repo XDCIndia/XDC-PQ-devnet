@@ -10,3 +10,4 @@ bin/
 explorer/run/
 # devnet-only keys of networks/local are public on purpose
 !networks/local/keys/*.key
+__pycache__/

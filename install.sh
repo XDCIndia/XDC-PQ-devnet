@@ -56,7 +56,7 @@ else say "Building the PQ XDC client (1-3 minutes)"; ./xpq build xdc; fi
 
 if [ "$UP" = 1 ]; then
   say "Starting a local PQ network"
-  ./xpq up "${UP_ARGS[@]}"
+  ./xpq up ${UP_ARGS[@]+"${UP_ARGS[@]}"}
 fi
 
 cat <<EOF
