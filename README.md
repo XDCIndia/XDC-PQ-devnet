@@ -54,6 +54,8 @@ cd ~/xdc-pq-devnet
 ./xpq pq new alice; ./xpq pq fund alice 100         # PQ account, funded from an ECDSA account
 ./xpq pq send alice --to 0x… --value 1              # PQ transaction (ML-DSA-44, type 0x50)
 ./xpq pq verify                                     # PQ verify precompile, valid and tampered input
+./xpq tools spam [--tps 20 --count 600]             # load test with ethPandaOps spamoor
+./xpq tools snoop start [node]                      # ethPandaOps rpc-snooper: logging RPC proxy on :41200
 ./xpq help <command>                                # flags of a command
 ```
 
@@ -111,6 +113,7 @@ block two epochs before the fork. Full design: [docs/pq-consensus-design.md](doc
 | `networks/local/` | Quickstart network: genesis (chain 20250) + devnet-only keys |
 | `networks/<id>/network.json` | Networks you can `xpq join` |
 | `explorer/` | dora explorer for XDPoS via [XDCIndia/dora](https://github.com/XDCIndia/dora) (`xpq explorer`) |
+| `docs/ethpandaops-tools.md` | Which ethPandaOps tools work on XDPoS, `xpq tools`, first load-test numbers |
 | `docs/pq-consensus-design.md` | Design doc (§14 lists where the code departs from it) |
 | `clients/xdposchain-pq.patch` | XinFinOrg/XDPoSChain, base 03a7b9fcc. Includes the miner coinbase fix |
 | `clients/oldxdc-pq.patch` | Legacy XDC 2.x (base 0648a96). Reads genesis `tip*` fork fields; needs `godebug randseednop=0` |

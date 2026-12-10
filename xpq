@@ -9,6 +9,7 @@
 #   ./xpq status | logs <node> | stop [node] | start [node] | down | reset
 #   ./xpq explorer start|stop|status                  dora block explorer for the network
 #   ./xpq pq new|fund|send|balance|verify             post-quantum accounts and transactions
+#   ./xpq tools install|spam|snoop                    ethPandaOps load test (spamoor) + RPC proxy (rpc-snooper)
 #
 # Run ./xpq help <command> for the flags of a command. Requirements: bash, curl,
 # python3; Go >= 1.26 to build clients. Linux and macOS.
@@ -572,17 +573,129 @@ cmd_explorer() {
   esac
 }
 
+# --------------------------------------------------------------------------
+# ethPandaOps tools that need only execution-layer JSON-RPC (pinned releases)
+SPAMOOR_VERSION=${XPQ_SPAMOOR_VERSION:-1.2.5}
+SNOOPER_VERSION=${XPQ_SNOOPER_VERSION:-0.0.21}
+TOOLS=$XPQ_HOME/tools
+SNOOP_PORT=$((PORT_BASE + 200))
+
+usage_tools() { cat <<'EOF'
+./xpq tools install                       download spamoor + rpc-snooper (ethPandaOps release binaries)
+./xpq tools spam [--scenario eoatx] [--tps 20] [--count 600] [--wallets 20] [--privkey HEX] [-- SPAMOOR-ARGS]
+                                          load test: spamoor sends transactions to every running node
+./xpq tools snoop start [node] | stop     rpc-snooper proxy in front of a node (default n1), logs every call
+./xpq tools status
+
+spam funds its child wallets from the genesis owner key (networks/local/keys/n1.key) on the
+local network; pass --privkey on other networks. Scenarios: ./xpq tools spam --scenario help.
+spamoor cannot sign PQ transactions (type 0x50) yet: use ./xpq pq send for those.
+The snooper listens on 127.0.0.1:PORT_BASE+200 (41200) and logs to .xpq/tools/logs/snooper.log.
+See docs/ethpandaops-tools.md.
+EOF
+}
+
+tools_platform() {
+  local os arch
+  case $(uname -s) in Linux) os=linux ;; Darwin) os=darwin ;; *) die "unsupported OS $(uname -s)" ;; esac
+  case $(uname -m) in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
+  echo "${os}_$arch"
+}
+tools_fetch() { # repo version dir
+  local repo=$1 ver=$2 dir=$TOOLS/$1 plat f
+  [ -f "$dir/.version" ] && [ "$(cat "$dir/.version")" = "$ver" ] && return 0
+  plat=$(tools_platform); f=${repo}_${ver}_${plat}.tar.gz
+  mkdir -p "$dir"
+  say "downloading $f"
+  curl -fsSL "https://github.com/ethpandaops/$repo/releases/download/v$ver/$f" -o "$TOOLS/$f" \
+    || die "no $repo v$ver build for $plat (set XPQ_$(echo "$repo" | tr a-z- A-Z_)_VERSION or build it from source)"
+  tar -xzf "$TOOLS/$f" -C "$dir" && rm -f "$TOOLS/$f"
+  chmod +x "$dir"/* 2>/dev/null || true
+  echo "$ver" > "$dir/.version"
+}
+tools_install() {
+  tools_fetch spamoor "$SPAMOOR_VERSION"
+  tools_fetch rpc-snooper "$SNOOPER_VERSION"
+  say "tools in $TOOLS: spamoor $SPAMOOR_VERSION, rpc-snooper $SNOOPER_VERSION"
+}
+snooper_bin() { ls "$TOOLS"/rpc-snooper/snooper* 2>/dev/null | head -1; }
+
+tools_spam() {
+  local scenario=eoatx tps=20 count=600 wallets=20 key="" extra=() rpcs=() d
+  while [ $# -gt 0 ]; do case $1 in
+    --scenario) scenario=$2; shift 2 ;; --tps) tps=$2; shift 2 ;; --count) count=$2; shift 2 ;;
+    --wallets) wallets=$2; shift 2 ;; --privkey) key=$2; shift 2 ;;
+    --) shift; extra=("$@"); break ;; -h|--help) usage_tools; return ;; *) die "unknown flag $1 (./xpq help tools)" ;; esac; done
+  tools_fetch spamoor "$SPAMOOR_VERSION"
+  [ "$scenario" = help ] && { "$TOOLS/spamoor/spamoor" 2>&1 | sed -n '/Implemented scenarios/,$p'; return; }
+  if [ -z "$key" ]; then
+    [ "$NETWORK" = local ] || die "--privkey HEX is required outside the local network (a funded ECDSA key)"
+    key=$(tr -d ' \r\n' < "$REPO/networks/local/keys/n1.key")
+  fi
+  for d in $(node_dirs); do running "$d" && rpcs+=(-h "$(node_env "$d"; rpc_url "$RPC")"); done
+  [ ${#rpcs[@]} -gt 0 ] || die "no running nodes"
+  mkdir -p "$TOOLS/logs"
+  local log=$TOOLS/logs/spamoor-$scenario-$(date +%Y%m%d-%H%M%S).log
+  say "spamoor $scenario: $tps tx/s, $count tx, $wallets wallets, $(( ${#rpcs[@]} / 2 )) nodes (log: $log)"
+  # XDC: 1 s blocks; pre-Amsterdam gas model (no EIP-8037 on XDC)
+  "$TOOLS/spamoor/spamoor" "$scenario" -p "$key" "${rpcs[@]}" --slot-duration 1s --pre-amsterdam-fee-model \
+    -t "$tps" -c "$count" --max-wallets "$wallets" ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" \
+    | grep --line-buffered -E 'block [0-9]+: submitted|finished|level=(error|fatal)' || true
+}
+
+tools_snoop() {
+  local action=${1:-status} node=${2:-n1} pidf=$TOOLS/snooper.pid bin
+  case $action in
+    start)
+      [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null && { say "snooper already running on 127.0.0.1:$SNOOP_PORT"; return; }
+      tools_fetch rpc-snooper "$SNOOPER_VERSION"; bin=$(snooper_bin)
+      [ -d "$NET/nodes/$node" ] || die "no node '$node'"
+      local target; target=$(node_env "$NET/nodes/$node"; rpc_url "$RPC")
+      mkdir -p "$TOOLS/logs"
+      if command -v setsid >/dev/null; then
+        setsid nohup "$bin" -p "$SNOOP_PORT" --hide-bodies --no-color "$target" >> "$TOOLS/logs/snooper.log" 2>&1 < /dev/null &
+      else
+        nohup "$bin" -p "$SNOOP_PORT" --hide-bodies --no-color "$target" >> "$TOOLS/logs/snooper.log" 2>&1 < /dev/null &
+      fi
+      echo $! > "$pidf"
+      say "snooper: http://127.0.0.1:$SNOOP_PORT -> $node ($target), log $TOOLS/logs/snooper.log"
+      ;;
+    stop) [ -f "$pidf" ] && kill "$(cat "$pidf")" 2>/dev/null || true; rm -f "$pidf"; say "snooper stopped" ;;
+    status)
+      if [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; then say "snooper running on 127.0.0.1:$SNOOP_PORT"
+      else say "snooper not running"; fi ;;
+    *) die "usage: ./xpq tools snoop start [node] | stop | status" ;;
+  esac
+}
+
+cmd_tools() {
+  local action=${1:-status}; shift || true
+  case $action in
+    install) tools_install ;;
+    spam) net_env; tools_spam "$@" ;;
+    snoop) net_env; tools_snoop "$@" ;;
+    status)
+      local t
+      for t in spamoor rpc-snooper; do
+        if [ -f "$TOOLS/$t/.version" ]; then say "$t $(cat "$TOOLS/$t/.version") installed"; else say "$t not installed"; fi
+      done
+      [ -f "$XPQ_HOME/net/net.env" ] && { net_env; tools_snoop status; } || true ;;
+    -h|--help|help) usage_tools ;;
+    *) die "unknown tools command '$action' (./xpq help tools)" ;;
+  esac
+}
+
 cmd_help() {
   case ${1:-} in
-    up) usage_up ;; add) usage_add ;; join) usage_join ;; stake) usage_stake ;; pq) usage_pq ;;
+    up) usage_up ;; add) usage_add ;; join) usage_join ;; stake) usage_stake ;; pq) usage_pq ;; tools) usage_tools ;;
     build) echo "./xpq build <$(echo $CLIENTS | tr ' ' '|')> [--src DIR] [--repo URL]   (clones the patch's base commit, applies clients/<client>-pq.patch, builds into .xpq/bin)" ;;
-    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
   esac
 }
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
+  build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|tools|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
   -h|--help) cmd_help ;;
   *) die "unknown command '$cmd' (./xpq help)" ;;
 esac
