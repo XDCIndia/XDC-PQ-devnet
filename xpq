@@ -135,7 +135,7 @@ pqkey_calldata() { # bin dir
 
 # full command line of a node
 client_args() { # dir -> fills ARGS
-  local d=$1; node_env "$d"
+  local d=$1; EXTRA_ARGS=""; node_env "$d"
   local nat="extip:${PUBLIC_IP:-127.0.0.1}" seal=0
   [ "$ROLE" = masternode ] && [ -f "$d/pqkey.json" ] && [ -f "$d/staked" ] && seal=1
   case $CLIENT in
@@ -169,6 +169,8 @@ client_args() { # dir -> fills ARGS
       ;;
   esac
   [ -n "${STATS:-}" ] && ARGS+=(--ethstats "xpq-$NAME:$STATS")
+  # per-node extra client flags, e.g. EXTRA_ARGS="--pq.qcprune" in node.env
+  [ -n "${EXTRA_ARGS:-}" ] && read -r -a _extra <<<"$EXTRA_ARGS" && ARGS+=("${_extra[@]}")
   return 0
 }
 

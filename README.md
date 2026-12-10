@@ -78,6 +78,8 @@ For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ
 | ~1810 | `xpq` registers every masternode's ML-DSA key (automatic) |
 | 2700 | XDPoS V2 (HotStuff-style QCs, ECDSA) |
 | 3150 | PQ fork: from the next epoch every vote, timeout, QC and TC is ML-DSA-44 (QCs ≈ n × 2,420 B + signer bitmap) |
+| optional `XDPoS.pqTxBlock` | PQ accounts: PQ transactions (type 0x50) and verify precompiles (`xpq up --pq-tx-block N`) |
+| optional `XDPoS.pqQCPruneBlock` | QC signature pruning: from here headers carry `SigRoot` and the block hash leaves out QC signatures (see below) |
 
 A masternode added with `xpq add --role masternode` is proposed with the minimum stake by the
 genesis owner (n1), registers its PQ key, restarts sealing, and enters the committee at a coming
@@ -91,6 +93,36 @@ ECDSA key controls), and offers **verify precompiles** to contracts: ML-DSA-44 a
 at `0x…0113` and SLH-DSA-SHA2-128s at `0x…0115` (the last two in the Bor / xOne format). A PQ transfer
 costs 93,000 gas. Spec: [docs/pq-accounts-spec.md](docs/pq-accounts-spec.md). Implemented in the xdc
 client; other clients do not have it yet and split at the first PQ transaction.
+
+### QC signature pruning (experimental)
+
+ML-DSA QCs make headers big: with 4 signers each block carries ~9.7 KB of signatures (~8.4 KB per
+block of chain data on 20250), and at 73 masternodes a QC would be ~177 KB. From the fork
+`XDPoS.pqQCPruneBlock` on, every PQ QC also carries `SigRoot = rlpHash(signatures)`, and the block hash,
+the V2 seal hash and the reward-file names are computed with the signature list emptied. A node run
+with `--pq.qcprune` can then drop QC signatures older than `--pq.qcprune.retain` blocks (default
+3 epochs, at least 2) without changing any hash; `verifyQC` checks `SigRoot` and refuses a QC whose
+signatures were pruned (`ErrQCSigsPruned`). Blocks before the fork keep their signatures: their hash
+covers them.
+
+Turn it on for a running network (all nodes need the patched client before the fork block):
+
+```bash
+./xpq down
+python3 - <<'EOF'
+import json; p=".xpq/net/genesis.json"; g=json.load(open(p))
+g["config"]["XDPoS"]["pqQCPruneBlock"] = 16200      # a block well above the current head
+json.dump(g, open(p, "w"), indent=1)
+EOF
+for d in .xpq/net/nodes/*; do .xpq/bin/xdc --datadir $d init .xpq/net/genesis.json; done   # keeps the chain
+echo 'EXTRA_ARGS="--pq.qcprune --pq.qcprune.retain 1800"' >> .xpq/net/nodes/n2/node.env   # per pruning node
+./xpq start
+```
+
+Keep at least one node without `--pq.qcprune` (an archive): a pruned node cannot serve full headers
+to a node syncing from block 0. Not audited yet: bad-block and fetcher caches keyed by hash (a block
+with tampered signatures has a valid block's hash; the `SigRoot` check rejects it). Running on chain
+20250 since 2026-12-10, fork at 16200; n1 archive, n2-n5 pruning.
 
 ### Joining a network
 
@@ -115,7 +147,7 @@ block two epochs before the fork. Full design: [docs/pq-consensus-design.md](doc
 | `explorer/` | dora explorer for XDPoS via [XDCIndia/dora](https://github.com/XDCIndia/dora) (`xpq explorer`) |
 | `docs/ethpandaops-tools.md` | Which ethPandaOps tools work on XDPoS, `xpq tools`, first load-test numbers |
 | `docs/pq-consensus-design.md` | Design doc (§14 lists where the code departs from it) |
-| `clients/xdposchain-pq.patch` | XinFinOrg/XDPoSChain, base 03a7b9fcc. Includes the miner coinbase fix |
+| `clients/xdposchain-pq.patch` | XinFinOrg/XDPoSChain, base 03a7b9fcc. Includes the miner coinbase fix, PQ accounts and QC signature pruning |
 | `clients/oldxdc-pq.patch` | Legacy XDC 2.x (base 0648a96). Reads genesis `tip*` fork fields; needs `godebug randseednop=0` |
 | `clients/geth-pq.patch` | XDCIndia/go-ethereum 58b2b042b (1.17.10-xdc.21) |
 | `clients/erigon-pq.patch` | XDCIndia/erigon-xdc 81fd8a2 |

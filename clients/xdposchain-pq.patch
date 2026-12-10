@@ -1,19 +1,21 @@
 # base: 03a7b9fcc2f12a28b7b15d706ae356be8091ca45 Merge pull request #3131 from XinFinOrg/dev-upgrade
 # apply: check out the base commit above, then: git apply xdposchain-pq.patch
 diff --git a/cmd/XDC/main.go b/cmd/XDC/main.go
-index 79b5046fa..2b9acfdb8 100644
+index 79b5046fa..73c99c04f 100644
 --- a/cmd/XDC/main.go
 +++ b/cmd/XDC/main.go
-@@ -103,6 +103,8 @@ var (
+@@ -103,6 +103,10 @@ var (
  		utils.MaxPeersFlag,
  		utils.MaxPendingPeersFlag,
  		utils.MinerEtherbaseFlag,
 +		utils.PQKeyFileFlag,
 +		utils.PQPasswordFileFlag,
++		utils.PQQCPruneFlag,
++		utils.PQQCPruneRetainFlag,
  		utils.MinerGasPriceFlag,
  		utils.MinerThreadsFlag,
  		utils.MiningEnabledFlag,
-@@ -207,6 +209,7 @@ func init() {
+@@ -207,6 +211,7 @@ func init() {
  		dumpCommand,
  		// See accountcmd.go:
  		accountCommand,
@@ -176,16 +178,26 @@ index 000000000..f0f8a4ed7
 +	return nil
 +}
 diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
-index 686090a1e..6a794b071 100644
+index 686090a1e..d661d5902 100644
 --- a/cmd/utils/flags.go
 +++ b/cmd/utils/flags.go
-@@ -378,6 +378,16 @@ var (
+@@ -378,6 +378,26 @@ var (
  		Value:    "0x000000000000000000000000000000000000abcd",
  		Category: flags.MinerCategory,
  	}
 +	PQKeyFileFlag = &cli.StringFlag{
 +		Name:     "pq.keyfile",
 +		Usage:    "ML-DSA-44 key file (from 'XDC pqkey new') used to sign post-quantum votes and timeouts once XDPoS.PQConsensusBlock is reached",
++		Category: flags.MinerCategory,
++	}
++	PQQCPruneFlag = &cli.BoolFlag{
++		Name:     "pq.qcprune",
++		Usage:    "Drop QC signatures from old headers (needs XDPoS.PQQCPruneBlock). Peers syncing from scratch need an archive node that keeps them",
++		Category: flags.MinerCategory,
++	}
++	PQQCPruneRetainFlag = &cli.Uint64Flag{
++		Name:     "pq.qcprune.retain",
++		Usage:    "Blocks of QC signatures to keep with --pq.qcprune (0 = 3 epochs; at least 2 epochs)",
 +		Category: flags.MinerCategory,
 +	}
 +	PQPasswordFileFlag = &cli.StringFlag{
@@ -196,12 +208,14 @@ index 686090a1e..6a794b071 100644
  	MinerExtraDataFlag = &cli.StringFlag{
  		Name:     "miner-extradata",
  		Aliases:  []string{"extradata"},
-@@ -1579,6 +1589,8 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
+@@ -1579,6 +1599,10 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
  
  	ks := stack.AccountManager().Backends(keystore.KeyStoreType)[0].(*keystore.KeyStore)
  	setEtherbase(ctx, ks, cfg)
 +	cfg.PQKeyFile = ctx.String(PQKeyFileFlag.Name)
 +	cfg.PQPasswordFile = ctx.String(PQPasswordFileFlag.Name)
++	cfg.PQQCPrune = ctx.Bool(PQQCPruneFlag.Name)
++	cfg.PQQCPruneRetain = ctx.Uint64(PQQCPruneRetainFlag.Name)
  	setGPO(ctx, &cfg.GPO)
  	setTxPool(ctx, &cfg.TxPool)
  	setMiner(ctx, &cfg.Miner)
@@ -243,7 +257,7 @@ index 9a914f0df..e36701525 100644
  	return x.config.Period
  }
 diff --git a/consensus/XDPoS/engines/engine_v2/engine.go b/consensus/XDPoS/engines/engine_v2/engine.go
-index 05017c9ab..86dd22786 100644
+index 05017c9ab..686d54644 100644
 --- a/consensus/XDPoS/engines/engine_v2/engine.go
 +++ b/consensus/XDPoS/engines/engine_v2/engine.go
 @@ -25,6 +25,7 @@ import (
@@ -291,6 +305,15 @@ index 05017c9ab..86dd22786 100644
  		timeoutWorker:   timeoutTimer,
  		BroadcastCh:     make(chan interface{}),
  		minePeriodCh:    minePeriodCh,
+@@ -380,7 +384,7 @@ func (x *XDPoS_v2) Prepare(chain consensus.ChainReader, header *types.Header) er
+ 
+ 	extra := types.ExtraFields_v2{
+ 		Round:      currentRound,
+-		QuorumCert: highestQC,
++		QuorumCert: x.headerQC(header.Number.Uint64(), highestQC),
+ 	}
+ 
+ 	extraBytes, err := extra.EncodeToBytes()
 @@ -665,6 +669,22 @@ func (x *XDPoS_v2) UpdateMasternodes(chain consensus.ChainReader, header *types.
  	log.Info("[UpdateMasternodes] take snapshot", "number", number, "hash", header.Hash())
  	x.lock.RUnlock()
@@ -338,7 +361,18 @@ index 05017c9ab..86dd22786 100644
  
  	if err != nil {
  		log.Warn("[VerifyTimeoutMessage] cannot verify timeout signature", "err", err)
-@@ -1019,6 +1033,13 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
+@@ -1002,6 +1016,10 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
+ 		log.Warn("[verifyQC] QC is Nil")
+ 		return utils.ErrInvalidQC
+ 	}
++	if err := quorumCert.CheckSigRoot(); err != nil {
++		log.Warn("[verifyQC] QC signatures do not match its SigRoot", "err", err)
++		return err
++	}
+ 
+ 	// Find the parent header from the parents slice if available
+ 	var parentHeader *types.Header
+@@ -1019,6 +1037,13 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
  		GapNumber:         quorumCert.GapNumber,
  	})
  
@@ -352,7 +386,7 @@ index 05017c9ab..86dd22786 100644
  	signatures, duplicates, err := RecoverUniqueSigners(signedVoteObj, quorumCert.Signatures)
  	if err != nil {
  		log.Error("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
-@@ -1265,6 +1286,15 @@ func (x *XDPoS_v2) calcMasternodes(chain consensus.ChainReader, blockNum *big.In
+@@ -1265,6 +1290,15 @@ func (x *XDPoS_v2) calcMasternodes(chain consensus.ChainReader, blockNum *big.In
  		return nil, nil, err
  	}
  	candidates := snap.NextEpochCandidates
@@ -1112,6 +1146,181 @@ index 000000000..90108c4c7
 +	(&XDPoS_v2{config: &params.XDPoSConfig{Epoch: pqTestEpoch, Gap: pqTestGap}}).MaybeInjectPQRegistry(&types.Header{Number: big.NewInt(int64(regBlock))}, st3)
 +	require.Zero(t, st3.GetCodeSize(params.PQKeyRegistryAddress))
 +}
+diff --git a/consensus/XDPoS/engines/engine_v2/qcprune.go b/consensus/XDPoS/engines/engine_v2/qcprune.go
+new file mode 100755
+index 000000000..df8f047cc
+--- /dev/null
++++ b/consensus/XDPoS/engines/engine_v2/qcprune.go
+@@ -0,0 +1,47 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package engine_v2
++
++import (
++	"errors"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++)
++
++var (
++	errQCSigRootMissing    = errors.New("post-quantum QC in header lacks the SigRoot required from XDPoS.PQQCPruneBlock")
++	errQCSigRootUnexpected = errors.New("QC in header has a SigRoot before XDPoS.PQQCPruneBlock or on an ECDSA QC")
++)
++
++// headerQC returns the QC to put in the header at number: highestQC itself, or
++// from the prune fork on, for a post-quantum QC, a copy carrying its SigRoot.
++func (x *XDPoS_v2) headerQC(number uint64, highestQC *types.QuorumCert) *types.QuorumCert {
++	if highestQC == nil || !x.config.IsPQQCPrune(number) || !x.isPQGap(highestQC.GapNumber) {
++		return highestQC
++	}
++	qc := *highestQC
++	qc.SigRoot = types.QCSigRoot(qc.Signatures)
++	return &qc
++}
++
++// checkHeaderQCSigRoot enforces the SigRoot rule for the QC of the header at
++// number: required on post-quantum QCs from the prune fork on, forbidden
++// otherwise, and when present it must match the signatures.
++func (x *XDPoS_v2) checkHeaderQCSigRoot(number uint64, qc *types.QuorumCert) error {
++	want := x.config.IsPQQCPrune(number) && x.isPQGap(qc.GapNumber)
++	has := qc.SigRoot != (common.Hash{})
++	switch {
++	case want && !has:
++		return errQCSigRootMissing
++	case !want && has:
++		return errQCSigRootUnexpected
++	}
++	return qc.CheckSigRoot()
++}
+diff --git a/consensus/XDPoS/engines/engine_v2/qcprune_helper_test.go b/consensus/XDPoS/engines/engine_v2/qcprune_helper_test.go
+new file mode 100755
+index 000000000..0a5616853
+--- /dev/null
++++ b/consensus/XDPoS/engines/engine_v2/qcprune_helper_test.go
+@@ -0,0 +1,10 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package engine_v2
++
++import "github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
++
++func decodeExtraForTest(extra []byte, v interface{}) error {
++	return utils.DecodeBytesExtraFields(extra, v)
++}
+diff --git a/consensus/XDPoS/engines/engine_v2/qcprune_test.go b/consensus/XDPoS/engines/engine_v2/qcprune_test.go
+new file mode 100755
+index 000000000..68cf6dca5
+--- /dev/null
++++ b/consensus/XDPoS/engines/engine_v2/qcprune_test.go
+@@ -0,0 +1,100 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package engine_v2
++
++import (
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/crypto"
++	"github.com/XinFinOrg/XDPoSChain/crypto/pqsig"
++	"github.com/stretchr/testify/require"
++)
++
++const pqPruneFork = 1400
++
++// pqQC builds a real 4-of-5 ML-DSA QC from the fixture.
++func pqQC(t *testing.T, f *pqFixture) *types.QuorumCert {
++	t.Helper()
++	v := sampleVote(pqFork)
++	h := voteHash(v)
++	var items []pqSigned
++	for i := 0; i < 4; i++ {
++		s, _, err := f.as(i).signPQ(f.chain, h, pqsig.KindVote)
++		require.NoError(t, err)
++		items = append(items, pqSigned{f.masternodes[i], s})
++	}
++	bitmap, sigs := f.engine.buildPQCert(f.chain, h, pqsig.KindVote, pqFork, items, f.masternodes)
++	return &types.QuorumCert{ProposedBlockInfo: v.ProposedBlockInfo, Signatures: sigs, GapNumber: pqFork, Signers: bitmap}
++}
++
++func TestHeaderQCSigRootRule(t *testing.T) {
++	f := newPQFixture(t, 5, 5)
++	f.engine.config.PQQCPruneBlock = big.NewInt(pqPruneFork)
++	qc := pqQC(t, f)
++
++	// Before the prune fork: no SigRoot is added, and one is refused.
++	before := f.engine.headerQC(pqPruneFork-1, qc)
++	require.Same(t, qc, before)
++	require.NoError(t, f.engine.checkHeaderQCSigRoot(pqPruneFork-1, before))
++	withRoot := *qc
++	withRoot.SigRoot = types.QCSigRoot(qc.Signatures)
++	require.ErrorIs(t, f.engine.checkHeaderQCSigRoot(pqPruneFork-1, &withRoot), errQCSigRootUnexpected)
++
++	// From the fork on: the header QC carries the root, the engine's own QC
++	// is left untouched, and a QC without one is refused.
++	at := f.engine.headerQC(pqPruneFork, qc)
++	require.NotSame(t, qc, at)
++	require.Zero(t, qc.SigRoot, "highestQC must not be modified")
++	require.Equal(t, types.QCSigRoot(qc.Signatures), at.SigRoot)
++	require.NoError(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, at))
++	require.ErrorIs(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, qc), errQCSigRootMissing)
++
++	// A SigRoot that does not match the signatures, and a pruned QC, are refused.
++	wrong := *at
++	wrong.Signatures = append([]types.Signature{}, at.Signatures[:3]...)
++	require.ErrorIs(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, &wrong), types.ErrQCSigRootMismatch)
++	pruned := *at
++	pruned.Signatures = nil
++	require.ErrorIs(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, &pruned), types.ErrQCSigsPruned)
++
++	// ECDSA QCs (before the PQ gap) never carry a SigRoot, even after the fork.
++	ecdsaQC := &types.QuorumCert{ProposedBlockInfo: qc.ProposedBlockInfo, Signatures: qc.Signatures, GapNumber: preForkGap}
++	require.Same(t, ecdsaQC, f.engine.headerQC(pqPruneFork, ecdsaQC))
++	require.NoError(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, ecdsaQC))
++	ecdsaRoot := *ecdsaQC
++	ecdsaRoot.SigRoot = types.QCSigRoot(ecdsaQC.Signatures)
++	require.ErrorIs(t, f.engine.checkHeaderQCSigRoot(pqPruneFork, &ecdsaRoot), errQCSigRootUnexpected)
++}
++
++// The proposer seal of a pruned header still verifies, and the block hash and
++// the signer recovered from the seal do not change.
++func TestPrunedHeaderKeepsSeal(t *testing.T) {
++	f := newPQFixture(t, 5, 5)
++	f.engine.config.PQQCPruneBlock = big.NewInt(pqPruneFork)
++	qc := f.engine.headerQC(pqPruneFork+1, pqQC(t, f))
++	extra, err := (&types.ExtraFields_v2{Round: 50, QuorumCert: qc}).EncodeToBytes()
++	require.NoError(t, err)
++	h := &types.Header{Number: big.NewInt(pqPruneFork + 1), GasLimit: 42000000, Time: 1700000000, Difficulty: big.NewInt(1), Extra: extra}
++
++	key, _ := crypto.GenerateKey()
++	seal, err := crypto.Sign(sigHash(h).Bytes(), key)
++	require.NoError(t, err)
++	h.Validator = seal
++
++	p, ok := types.PrunedHeader(h)
++	require.True(t, ok)
++	require.Less(t, len(p.Extra), len(h.Extra)-4*pqsig.SignatureSize+1)
++	require.Equal(t, h.Hash(), p.Hash())
++	require.Equal(t, sigHash(h), sigHash(p))
++	pub, err := crypto.SigToPub(sigHash(p).Bytes(), p.Validator)
++	require.NoError(t, err)
++	require.Equal(t, crypto.PubkeyToAddress(key.PublicKey), crypto.PubkeyToAddress(*pub))
++
++	// verifyQC refuses the pruned QC outright, before any epoch lookup.
++	var fields types.ExtraFields_v2
++	require.NoError(t, decodeExtraForTest(p.Extra, &fields))
++	require.ErrorIs(t, f.engine.verifyQC(f.chain, fields.QuorumCert, nil), types.ErrQCSigsPruned)
++}
 diff --git a/consensus/XDPoS/engines/engine_v2/snapshot.go b/consensus/XDPoS/engines/engine_v2/snapshot.go
 index 571bfc29b..c9cfc521b 100644
 --- a/consensus/XDPoS/engines/engine_v2/snapshot.go
@@ -1269,6 +1478,34 @@ index bde5176fd..f550a0957 100644
  	}
  
  	timeoutMsg.SetSigner(x.signer)
+diff --git a/consensus/XDPoS/engines/engine_v2/utils.go b/consensus/XDPoS/engines/engine_v2/utils.go
+index 71b8949a5..7d0df32bf 100644
+--- a/consensus/XDPoS/engines/engine_v2/utils.go
++++ b/consensus/XDPoS/engines/engine_v2/utils.go
+@@ -36,7 +36,7 @@ func sigHash(header *types.Header) (hash common.Hash) {
+ 		header.GasLimit,
+ 		header.GasUsed,
+ 		header.Time,
+-		header.Extra,
++		header.HashExtra(),
+ 		header.MixDigest,
+ 		header.Nonce,
+ 		header.Validators,
+diff --git a/consensus/XDPoS/engines/engine_v2/verifyHeader.go b/consensus/XDPoS/engines/engine_v2/verifyHeader.go
+index 65b3b70e8..5b134e300 100644
+--- a/consensus/XDPoS/engines/engine_v2/verifyHeader.go
++++ b/consensus/XDPoS/engines/engine_v2/verifyHeader.go
+@@ -81,6 +81,10 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
+ 		log.Warn("[verifyHeader] quorumCert is nil")
+ 		return utils.ErrInvalidQuorumCert
+ 	}
++	if err := x.checkHeaderQCSigRoot(header.Number.Uint64(), quorumCert); err != nil {
++		log.Warn("[verifyHeader] QC SigRoot check failed", "number", header.Number, "err", err)
++		return err
++	}
+ 
+ 	minePeriod := uint64(x.config.V2.Config(uint64(round)).MinePeriod)
+ 	if parent.Number.Uint64() >= x.config.V2.SwitchBlock.Uint64() && parent.Time+minePeriod > header.Time {
 diff --git a/consensus/XDPoS/engines/engine_v2/vote.go b/consensus/XDPoS/engines/engine_v2/vote.go
 index b16ba0f6c..58c959515 100644
 --- a/consensus/XDPoS/engines/engine_v2/vote.go
@@ -1948,8 +2185,33 @@ index dab48e7ee..1b94e497e 100644
  	if tx.Gas() < intrGas {
  		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas)
  	}
+diff --git a/core/types/block.go b/core/types/block.go
+index 63e5d661d..d997a146d 100644
+--- a/core/types/block.go
++++ b/core/types/block.go
+@@ -105,6 +105,11 @@ type headerMarshaling struct {
+ // Hash returns the block hash of the header, which is simply the keccak256 hash of its
+ // RLP encoding.
+ func (h *Header) Hash() common.Hash {
++	if extra, ok := PrunableExtra(h.Extra); ok {
++		cp := *h
++		cp.Extra = extra
++		return rlpHash(&cp)
++	}
+ 	return rlpHash(h)
+ }
+ 
+@@ -142,7 +147,7 @@ func (h *Header) HashNoValidator() common.Hash {
+ 		h.GasLimit,
+ 		h.GasUsed,
+ 		h.Time,
+-		h.Extra,
++		h.hashExtra(),
+ 		h.MixDigest,
+ 		h.Nonce,
+ 		h.Validators,
 diff --git a/core/types/consensus_v2.go b/core/types/consensus_v2.go
-index 5fc28c2f2..d2e1068ef 100644
+index 5fc28c2f2..5aaddbba9 100644
 --- a/core/types/consensus_v2.go
 +++ b/core/types/consensus_v2.go
 @@ -5,6 +5,7 @@ import (
@@ -1997,15 +2259,16 @@ index 5fc28c2f2..d2e1068ef 100644
  	}
  }
  
-@@ -119,6 +129,7 @@ func (s *SyncInfo) DeepCopy() interface{} {
+@@ -119,6 +129,8 @@ func (s *SyncInfo) DeepCopy() interface{} {
  			},
  			Signatures: sigsCopy,
  			GapNumber:  s.HighestQuorumCert.GapNumber,
 +			Signers:    common.CopyBytes(s.HighestQuorumCert.Signers),
++			SigRoot:    s.HighestQuorumCert.SigRoot,
  		}
  	}
  
-@@ -132,6 +143,7 @@ func (s *SyncInfo) DeepCopy() interface{} {
+@@ -132,6 +144,7 @@ func (s *SyncInfo) DeepCopy() interface{} {
  			Round:      s.HighestTimeoutCert.Round,
  			Signatures: sigsCopy,
  			GapNumber:  s.HighestTimeoutCert.GapNumber,
@@ -2013,7 +2276,7 @@ index 5fc28c2f2..d2e1068ef 100644
  		}
  	}
  	return &SyncInfo{
-@@ -149,6 +161,11 @@ type QuorumCert struct {
+@@ -149,6 +162,15 @@ type QuorumCert struct {
  	ProposedBlockInfo *BlockInfo  `json:"proposedBlockInfo"`
  	Signatures        []Signature `json:"signatures"`
  	GapNumber         uint64      `json:"gapNumber"`
@@ -2022,10 +2285,14 @@ index 5fc28c2f2..d2e1068ef 100644
 +	// signature per set bit, in index order. Nil for ECDSA certificates, whose
 +	// signers are recovered, so their encoding is unchanged.
 +	Signers hexutil.Bytes `json:"signers,omitempty" rlp:"optional"`
++	// SigRoot is QCSigRoot(Signatures). Post-quantum QCs in headers carry it
++	// from XDPoS.PQQCPruneBlock on, which lets nodes prune the signatures:
++	// see consensus_v2_sigroot.go. Zero (and omitted) otherwise.
++	SigRoot common.Hash `json:"sigRoot,omitempty" rlp:"optional"`
  }
  
  // Timeout Certificate struct in XDPoS 2.0
-@@ -156,6 +173,8 @@ type TimeoutCert struct {
+@@ -156,6 +178,8 @@ type TimeoutCert struct {
  	Round      Round
  	Signatures []Signature
  	GapNumber  uint64
@@ -2256,6 +2523,282 @@ index 000000000..23bb1ff54
 +	}
 +	if idx, err := SignerIndices([]byte{0x1f}, 5); err != nil || len(idx) != 5 {
 +		t.Fatalf("full 5-node bitmap: %v %v", idx, err)
++	}
++}
+diff --git a/core/types/consensus_v2_sigroot.go b/core/types/consensus_v2_sigroot.go
+new file mode 100755
+index 000000000..d7f8d4cdb
+--- /dev/null
++++ b/core/types/consensus_v2_sigroot.go
+@@ -0,0 +1,135 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package types
++
++import (
++	"bytes"
++	"errors"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/rlp"
++)
++
++// Prunable QC signatures (XDPoS.PQQCPruneBlock).
++//
++// From the prune fork on, the post-quantum QC in a block header carries
++// SigRoot, the hash of its signature list, and the header's hashes (Hash,
++// HashNoValidator and the XDPoS seal hash) are computed over the extra data
++// with that signature list emptied. The signatures still travel with every
++// header and are checked against SigRoot and verified on import, so consensus
++// is unchanged; but once a block is old enough a node can drop them from its
++// database without changing the block hash or invalidating the proposer seal.
++//
++// Because the hash no longer covers the signature bytes, a header whose
++// signatures were altered in transit keeps its hash. Such a header fails
++// CheckSigRoot, so importers must reject it as invalid input from that peer,
++// never record its hash as a bad block.
++
++var (
++	ErrQCSigRootMismatch = errors.New("QC signatures do not match the QC's SigRoot")
++	ErrQCSigsPruned      = errors.New("QC signatures were pruned and cannot be verified")
++)
++
++// QCSigRoot commits to a QC's signature list.
++func QCSigRoot(sigs []Signature) common.Hash {
++	if sigs == nil {
++		sigs = []Signature{}
++	}
++	return rlpHash(sigs)
++}
++
++// CheckSigRoot returns nil when the QC has no SigRoot or its signatures match
++// it, ErrQCSigsPruned when it has a SigRoot but no signatures, and
++// ErrQCSigRootMismatch otherwise.
++func (qc *QuorumCert) CheckSigRoot() error {
++	if qc == nil || qc.SigRoot == (common.Hash{}) {
++		return nil
++	}
++	if len(qc.Signatures) == 0 {
++		return ErrQCSigsPruned
++	}
++	if QCSigRoot(qc.Signatures) != qc.SigRoot {
++		return ErrQCSigRootMismatch
++	}
++	return nil
++}
++
++// hasQCSigRootField reports, without decoding any signature, whether extra is
++// XDPoS 2.0 extra data whose QC encodes the optional SigRoot field.
++func hasQCSigRootField(extra []byte) bool {
++	if len(extra) < 2 || extra[0] != 2 {
++		return false
++	}
++	content, rest, err := rlp.SplitList(extra[1:])
++	if err != nil || len(rest) != 0 {
++		return false
++	}
++	_, _, afterRound, err := rlp.Split(content)
++	if err != nil {
++		return false
++	}
++	qc, _, err := rlp.SplitList(afterRound)
++	if err != nil {
++		return false
++	}
++	n, err := rlp.CountValues(qc)
++	return err == nil && n >= 5
++}
++
++// PrunableExtra returns extra in its pruned form, the QC's signature list
++// emptied, if extra is XDPoS 2.0 extra data whose QC has a SigRoot. The pruned
++// form is what the header hashes cover; it is the same for a header before and
++// after pruning.
++func PrunableExtra(extra []byte) ([]byte, bool) {
++	if !hasQCSigRootField(extra) {
++		return nil, false
++	}
++	var fields ExtraFields_v2
++	if err := rlp.DecodeBytes(extra[1:], &fields); err != nil {
++		return nil, false
++	}
++	if fields.QuorumCert == nil || fields.QuorumCert.SigRoot == (common.Hash{}) {
++		return nil, false
++	}
++	qc := *fields.QuorumCert
++	qc.Signatures = []Signature{}
++	fields.QuorumCert = &qc
++	out, err := fields.EncodeToBytes()
++	if err != nil {
++		return nil, false
++	}
++	return out, true
++}
++
++// hashExtra is the extra data the header hashes cover.
++func (h *Header) hashExtra() []byte {
++	if pruned, ok := PrunableExtra(h.Extra); ok {
++		return pruned
++	}
++	return h.Extra
++}
++
++// HashExtra is the extra data the header hashes and the XDPoS seal hash cover:
++// Extra itself, or its pruned form when its QC has a SigRoot.
++func (h *Header) HashExtra() []byte { return h.hashExtra() }
++
++// PrunedHeader returns a copy of h without its QC signatures, or false when h
++// has none that may be pruned. The copy has the same Hash as h.
++func PrunedHeader(h *Header) (*Header, bool) {
++	if h == nil {
++		return nil, false
++	}
++	pruned, ok := PrunableExtra(h.Extra)
++	if !ok || bytes.Equal(pruned, h.Extra) {
++		return nil, false
++	}
++	cp := CopyHeader(h)
++	cp.Extra = pruned
++	return cp, true
++}
+diff --git a/core/types/consensus_v2_sigroot_test.go b/core/types/consensus_v2_sigroot_test.go
+new file mode 100755
+index 000000000..2e79645c4
+--- /dev/null
++++ b/core/types/consensus_v2_sigroot_test.go
+@@ -0,0 +1,129 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++
++package types
++
++import (
++	"bytes"
++	"math/big"
++	"testing"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/rlp"
++)
++
++func sigRootTestHeader(t *testing.T, withRoot bool, sigs []Signature) *Header {
++	t.Helper()
++	qc := &QuorumCert{
++		ProposedBlockInfo: &BlockInfo{Hash: common.HexToHash("0xaa"), Round: 41, Number: big.NewInt(5000)},
++		Signatures:        sigs,
++		GapNumber:         4050,
++		Signers:           []byte{0x7f},
++	}
++	if withRoot {
++		qc.SigRoot = QCSigRoot(sigs)
++	}
++	extra, err := (&ExtraFields_v2{Round: 42, QuorumCert: qc}).EncodeToBytes()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &Header{Number: big.NewInt(5001), GasLimit: 42000000, Time: 1700000000, Extra: extra, Difficulty: big.NewInt(1)}
++}
++
++func testSigs(n int) []Signature {
++	sigs := make([]Signature, n)
++	for i := range sigs {
++		sigs[i] = bytes.Repeat([]byte{byte(i + 1)}, 2420)
++	}
++	return sigs
++}
++
++func TestPrunedHeaderKeepsHashes(t *testing.T) {
++	h := sigRootTestHeader(t, true, testSigs(7))
++	p, ok := PrunedHeader(h)
++	if !ok {
++		t.Fatal("header with SigRoot not prunable")
++	}
++	if len(p.Extra) >= len(h.Extra)-7*2420 {
++		t.Fatalf("pruned extra %d B, full %d B: signatures not dropped", len(p.Extra), len(h.Extra))
++	}
++	if p.Hash() != h.Hash() {
++		t.Fatal("pruning changed Hash")
++	}
++	if p.HashNoValidator() != h.HashNoValidator() {
++		t.Fatal("pruning changed HashNoValidator")
++	}
++	if !bytes.Equal(p.HashExtra(), h.HashExtra()) {
++		t.Fatal("pruning changed HashExtra")
++	}
++	if _, again := PrunedHeader(p); again {
++		t.Fatal("pruned header pruned twice")
++	}
++	// The pruned header survives a database round trip with the same hash.
++	enc, _ := rlp.EncodeToBytes(p)
++	var dec Header
++	if err := rlp.DecodeBytes(enc, &dec); err != nil {
++		t.Fatal(err)
++	}
++	if dec.Hash() != h.Hash() {
++		t.Fatal("decoded pruned header has another hash")
++	}
++	var fields ExtraFields_v2
++	if err := rlp.DecodeBytes(dec.Extra[1:], &fields); err != nil {
++		t.Fatal(err)
++	}
++	if err := fields.QuorumCert.CheckSigRoot(); err != ErrQCSigsPruned {
++		t.Fatalf("pruned QC: CheckSigRoot = %v, want ErrQCSigsPruned", err)
++	}
++}
++
++func TestHeaderWithoutSigRootHashesAsBefore(t *testing.T) {
++	h := sigRootTestHeader(t, false, testSigs(7))
++	if h.Hash() != rlpHash(h) {
++		t.Fatal("a QC without SigRoot must hash exactly as before the fork")
++	}
++	if _, ok := PrunedHeader(h); ok {
++		t.Fatal("a QC without SigRoot must not be prunable")
++	}
++	// V1-style extra data: vanity, no V2 version byte.
++	v1 := &Header{Number: big.NewInt(10), Extra: append(bytes.Repeat([]byte{2}, 32), make([]byte, 65)...), Difficulty: big.NewInt(1)}
++	if v1.Hash() != rlpHash(v1) {
++		t.Fatal("V1 header hash changed")
++	}
++}
++
++func TestSigRootBindsSignatures(t *testing.T) {
++	h := sigRootTestHeader(t, true, testSigs(7))
++	var fields ExtraFields_v2
++	if err := rlp.DecodeBytes(h.Extra[1:], &fields); err != nil {
++		t.Fatal(err)
++	}
++	if err := fields.QuorumCert.CheckSigRoot(); err != nil {
++		t.Fatalf("intact QC: %v", err)
++	}
++	// Swap one signature: the hash stays (it does not cover signatures), the
++	// SigRoot check must fail.
++	fields.QuorumCert.Signatures[3] = bytes.Repeat([]byte{0xee}, 2420)
++	tampered, _ := fields.EncodeToBytes()
++	th := CopyHeader(h)
++	th.Extra = tampered
++	if th.Hash() != h.Hash() {
++		t.Fatal("expected the same hash for tampered signatures")
++	}
++	if err := fields.QuorumCert.CheckSigRoot(); err != ErrQCSigRootMismatch {
++		t.Fatalf("tampered QC: CheckSigRoot = %v, want ErrQCSigRootMismatch", err)
++	}
++	// Dropping a signature is caught too.
++	fields.QuorumCert.Signatures = testSigs(6)
++	if err := fields.QuorumCert.CheckSigRoot(); err != ErrQCSigRootMismatch {
++		t.Fatalf("short QC: CheckSigRoot = %v, want ErrQCSigRootMismatch", err)
++	}
++}
++
++func TestChangingSigRootChangesHash(t *testing.T) {
++	a := sigRootTestHeader(t, true, testSigs(7))
++	b := sigRootTestHeader(t, true, testSigs(6))
++	if a.Hash() == b.Hash() {
++		t.Fatal("headers committing to different signature sets share a hash")
 +	}
 +}
 diff --git a/core/types/receipt.go b/core/types/receipt.go
@@ -4098,10 +4641,19 @@ index 000000000..3f73191d3
 +- Key rotation; the other clients (erigon, reth, xone ports); a language-neutral spec with test vectors.
 +- Nothing is committed.
 diff --git a/eth/backend.go b/eth/backend.go
-index 6280b4967..95892132a 100644
+index 6280b4967..6765bf663 100644
 --- a/eth/backend.go
 +++ b/eth/backend.go
-@@ -708,6 +708,12 @@ func (e *Ethereum) StartStaking(local bool) error {
+@@ -79,6 +79,8 @@ type Ethereum struct {
+ 	// Channel for shutting down the service
+ 	shutdownChan chan bool
+ 
++	qcPruner *qcPruner
++
+ 	orderPool   *legacypool.OrderPool
+ 	lendingPool *legacypool.LendingPool
+ 	handler     *handler
+@@ -708,6 +710,12 @@ func (e *Ethereum) StartStaking(local bool) error {
  			return fmt.Errorf("signer missing: %v", err)
  		}
  		XDPoS.Authorize(eb, wallet.SignHash)
@@ -4114,6 +4666,23 @@ index 6280b4967..95892132a 100644
  	}
  	if local {
  		// If local (CPU) mining is started, we can disable the transaction rejection
+@@ -762,12 +770,16 @@ func (e *Ethereum) Start() error {
+ 	}
+ 	// Start the networking layer and the light server if requested
+ 	e.handler.Start(maxPeers)
++	e.startQCPruner()
+ 	return nil
+ }
+ 
+ // Stop implements node.Lifecycle, terminating all internal goroutines used by the
+ // Ethereum protocol.
+ func (e *Ethereum) Stop() error {
++	if e.qcPruner != nil {
++		e.qcPruner.stop()
++	}
+ 	log.Info("Stopping Ethereum bloomIndexer start")
+ 	e.bloomIndexer.Close()
+ 	log.Info("Ethereum bloomIndexer stopped")
 diff --git a/eth/backend_pq.go b/eth/backend_pq.go
 new file mode 100644
 index 000000000..f78fd4557
@@ -4163,6 +4732,199 @@ index 000000000..f78fd4557
 +	engine.AuthorizePQ(key)
 +	log.Info("Post-quantum signing key loaded", "address", owner, "scheme", "ML-DSA-44")
 +	return nil
++}
+diff --git a/eth/backend_qcprune.go b/eth/backend_qcprune.go
+new file mode 100755
+index 000000000..c82dd0676
+--- /dev/null
++++ b/eth/backend_qcprune.go
+@@ -0,0 +1,147 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package eth
++
++import (
++	"encoding/binary"
++	"sync"
++
++	"github.com/XinFinOrg/XDPoSChain/common"
++	"github.com/XinFinOrg/XDPoSChain/core"
++	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
++	"github.com/XinFinOrg/XDPoSChain/core/types"
++	"github.com/XinFinOrg/XDPoSChain/ethdb"
++	"github.com/XinFinOrg/XDPoSChain/log"
++)
++
++// qcPruneLastKey stores the highest block number the QC pruner has handled.
++var qcPruneLastKey = []byte("XDPoS-pq-qcprune-last")
++
++// qcPruneBatch caps how many headers one pass rewrites before checking for
++// shutdown and writing its progress.
++const qcPruneBatch = 1024
++
++// qcPruner drops the QC signatures of canonical headers older than retain
++// blocks (see types.PrunedHeader). Pruned headers keep their hashes, but they
++// can no longer prove their QC to a peer that syncs them from scratch: such a
++// peer needs an archive node (one without --pq.qcprune) or a trusted checkpoint.
++type qcPruner struct {
++	db     ethdb.Database
++	chain  *core.BlockChain
++	fork   uint64
++	retain uint64
++	quit   chan struct{}
++	wg     sync.WaitGroup
++}
++
++func newQCPruner(db ethdb.Database, chain *core.BlockChain, fork, retain uint64) *qcPruner {
++	return &qcPruner{db: db, chain: chain, fork: fork, retain: retain, quit: make(chan struct{})}
++}
++
++func (p *qcPruner) start() {
++	heads := make(chan core.ChainHeadEvent, 16)
++	sub := p.chain.SubscribeChainHeadEvent(heads)
++	p.wg.Add(1)
++	go func() {
++		defer p.wg.Done()
++		defer sub.Unsubscribe()
++		if h := p.chain.CurrentHeader(); h != nil {
++			p.pruneTo(h.Number.Uint64())
++		}
++		for {
++			select {
++			case ev := <-heads:
++				if ev.Block != nil {
++					p.pruneTo(ev.Block.NumberU64())
++				}
++			case <-sub.Err():
++				return
++			case <-p.quit:
++				return
++			}
++		}
++	}()
++	log.Info("QC signature pruning enabled", "fork", p.fork, "retain", p.retain)
++}
++
++func (p *qcPruner) stop() {
++	close(p.quit)
++	p.wg.Wait()
++}
++
++func (p *qcPruner) last() (uint64, bool) {
++	b, err := p.db.Get(qcPruneLastKey)
++	if err != nil || len(b) != 8 {
++		return 0, false
++	}
++	return binary.BigEndian.Uint64(b), true
++}
++
++// pruneTo prunes every canonical header up to head-retain not yet handled.
++func (p *qcPruner) pruneTo(head uint64) {
++	if head < p.retain {
++		return
++	}
++	target := head - p.retain
++	next := p.fork
++	if last, ok := p.last(); ok && last+1 > next {
++		next = last + 1
++	}
++	for next <= target {
++		select {
++		case <-p.quit:
++			return
++		default:
++		}
++		end := target
++		if end-next+1 > qcPruneBatch {
++			end = next + qcPruneBatch - 1
++		}
++		batch := p.db.NewBatch()
++		pruned, saved := 0, 0
++		done := next - 1
++		for n := next; n <= end; n++ {
++			hash := rawdb.ReadCanonicalHash(p.db, n)
++			if hash == (common.Hash{}) {
++				break
++			}
++			h := rawdb.ReadHeader(p.db, hash, n)
++			if h == nil {
++				break
++			}
++			if ph, ok := types.PrunedHeader(h); ok {
++				if ph.Hash() != hash {
++					log.Error("QC pruning would change a block hash; pruning stopped", "number", n, "hash", hash, "pruned", ph.Hash())
++					return
++				}
++				rawdb.WriteHeader(batch, ph)
++				pruned++
++				saved += len(h.Extra) - len(ph.Extra)
++			}
++			done = n
++		}
++		if done < next {
++			return
++		}
++		var enc [8]byte
++		binary.BigEndian.PutUint64(enc[:], done)
++		if err := batch.Put(qcPruneLastKey, enc[:]); err != nil {
++			log.Error("QC pruning: cannot record progress", "err", err)
++			return
++		}
++		if err := batch.Write(); err != nil {
++			log.Error("QC pruning: batch write failed", "err", err)
++			return
++		}
++		if pruned > 0 {
++			log.Info("Pruned QC signatures", "from", next, "to", done, "headers", pruned, "bytes", common.StorageSize(saved))
++		}
++		next = done + 1
++	}
++}
+diff --git a/eth/backend_qcprune_start.go b/eth/backend_qcprune_start.go
+new file mode 100755
+index 000000000..260f8dc41
+--- /dev/null
++++ b/eth/backend_qcprune_start.go
+@@ -0,0 +1,34 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package eth
++
++import "github.com/XinFinOrg/XDPoSChain/log"
++
++// startQCPruner starts QC signature pruning when --pq.qcprune is set.
++func (e *Ethereum) startQCPruner() {
++	if !e.config.PQQCPrune {
++		return
++	}
++	cfg := e.blockchain.Config()
++	if cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.PQQCPruneBlock == nil || !cfg.XDPoS.PQQCPruneBlock.IsUint64() {
++		log.Warn("--pq.qcprune ignored: the chain config sets no XDPoS.PQQCPruneBlock")
++		return
++	}
++	epoch := cfg.XDPoS.Epoch
++	retain := e.config.PQQCPruneRetain
++	if retain == 0 {
++		retain = 3 * epoch
++	}
++	if min := 2 * epoch; retain < min {
++		log.Warn("--pq.qcprune.retain raised to 2 epochs", "asked", retain, "using", min)
++		retain = min
++	}
++	e.qcPruner = newQCPruner(e.chainDb, e.blockchain, cfg.XDPoS.PQQCPruneBlock.Uint64(), retain)
++	e.qcPruner.start()
 +}
 diff --git a/eth/bft/bft_handler.go b/eth/bft/bft_handler.go
 index 188bd288d..92916f194 100644
@@ -4314,10 +5076,10 @@ index 000000000..156a54e2a
 +	}
 +}
 diff --git a/eth/ethconfig/config.go b/eth/ethconfig/config.go
-index f0fed57ec..91c365d2a 100644
+index f0fed57ec..e1d527bd7 100644
 --- a/eth/ethconfig/config.go
 +++ b/eth/ethconfig/config.go
-@@ -74,6 +74,11 @@ type Config struct {
+@@ -74,6 +74,15 @@ type Config struct {
  	NetworkId uint64
  	SyncMode  downloader.SyncMode
  
@@ -4325,6 +5087,10 @@ index f0fed57ec..91c365d2a 100644
 +	// Set from --pq.keyfile / --pq.password only; not part of the TOML config.
 +	PQKeyFile      string `toml:"-"`
 +	PQPasswordFile string `toml:"-"`
++	// PQQCPrune drops QC signatures from headers older than PQQCPruneRetain
++	// blocks (default 3 epochs) once XDPoS.PQQCPruneBlock is set.
++	PQQCPrune       bool   `toml:"-"`
++	PQQCPruneRetain uint64 `toml:"-"`
 +
  	// Fast sync pivot configuration
  	FastSyncPivotNumber uint64      // Pivot block number for fast sync (0 = use default calculation)
@@ -4463,38 +5229,45 @@ index 5f3e135d1..bdedd8fb0 100644
 +	return &author
 +}
 diff --git a/params/config.go b/params/config.go
-index aae70b71f..431aa6df9 100644
+index aae70b71f..0d7b069e2 100644
 --- a/params/config.go
 +++ b/params/config.go
-@@ -434,6 +434,8 @@ func chainConfigSemanticXDPoSEqual(a, b *XDPoSConfig) bool {
+@@ -434,6 +434,9 @@ func chainConfigSemanticXDPoSEqual(a, b *XDPoSConfig) bool {
  		a.FoundationWalletAddr == b.FoundationWalletAddr &&
  		a.MaxMasternodesV2 == b.MaxMasternodesV2 &&
  		a.SkipV1Validation == b.SkipV1Validation &&
 +		bigEqualNil(a.PQConsensusBlock, b.PQConsensusBlock) &&
 +		bigEqualNil(a.PQTxBlock, b.PQTxBlock) &&
++		bigEqualNil(a.PQQCPruneBlock, b.PQQCPruneBlock) &&
  		chainConfigSemanticV2Equal(a.V2, b.V2)
  }
  
-@@ -795,6 +797,9 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
+@@ -795,6 +798,12 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
  			if err := CheckSwitchBlockAlignment(c.XDPoS.V2.SwitchBlock, c.XDPoS.Epoch); err != nil {
  				return fmt.Errorf("invalid chain config: %w", err)
  			}
 +			if err := c.XDPoS.CheckPQConsensusBlock(); err != nil {
 +				return fmt.Errorf("invalid chain config: %w", err)
 +			}
++			if err := c.XDPoS.CheckPQQCPruneBlock(); err != nil {
++				return fmt.Errorf("invalid chain config: %w", err)
++			}
  		}
  	}
  	return nil
 diff --git a/params/config_compat.go b/params/config_compat.go
-index c5407e597..0a6fcdcd2 100644
+index c5407e597..5e5c58246 100644
 --- a/params/config_compat.go
 +++ b/params/config_compat.go
-@@ -150,6 +150,12 @@ func checkXDPoSCompatible(stored, newcfg *XDPoSConfig, head *big.Int, xdposRound
+@@ -150,6 +150,15 @@ func checkXDPoSCompatible(stored, newcfg *XDPoSConfig, head *big.Int, xdposRound
  	if stored.SkipV1Validation != newcfg.SkipV1Validation {
  		return newCompatError("XDPoS.SkipV1Validation", xdposCompatBlock(stored), xdposCompatBlock(newcfg))
  	}
 +	if isForkIncompatible(stored.PQConsensusBlock, newcfg.PQConsensusBlock, head) {
 +		return newCompatError("XDPoS.PQConsensusBlock", stored.PQConsensusBlock, newcfg.PQConsensusBlock)
++	}
++	if isForkIncompatible(stored.PQQCPruneBlock, newcfg.PQQCPruneBlock, head) {
++		return newCompatError("XDPoS.PQQCPruneBlock", stored.PQQCPruneBlock, newcfg.PQQCPruneBlock)
 +	}
 +	if isForkIncompatible(stored.PQTxBlock, newcfg.PQTxBlock, head) {
 +		return newCompatError("XDPoS.PQTxBlock", stored.PQTxBlock, newcfg.PQTxBlock)
@@ -4522,10 +5295,10 @@ index 6494b3285..0efeef743 100644
  	}
  }
 diff --git a/params/config_xdpos.go b/params/config_xdpos.go
-index 2f1c701be..053a908a9 100644
+index 2f1c701be..e3667fab5 100644
 --- a/params/config_xdpos.go
 +++ b/params/config_xdpos.go
-@@ -52,6 +52,18 @@ type XDPoSConfig struct {
+@@ -52,6 +52,24 @@ type XDPoSConfig struct {
  	SkipV1Validation     bool           //Skip Block Validation for testing purpose, V1 consensus only
  	V2                   *V2            `json:"v2"`
  
@@ -4541,31 +5314,42 @@ index 2f1c701be..053a908a9 100644
 +	// disables it.
 +	PQTxBlock *big.Int `json:"pqTxBlock,omitempty"`
 +
++	// PQQCPruneBlock makes QC signatures prunable: from this block on, the
++	// post-quantum QC in each header carries SigRoot, the hash of its
++	// signatures, and header hashes leave the signatures out. Needs
++	// PQConsensusBlock. Nil disables it.
++	PQQCPruneBlock *big.Int `json:"pqQCPruneBlock,omitempty"`
++
  	json jsonFieldPresence `json:"-"`
  }
  
-@@ -73,6 +85,8 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
+@@ -73,6 +91,9 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
  		LegacyFoudationWalletAddr common.Address `json:"foudationWalletAddr"`
  		SkipV1Validation          bool           `json:"SkipV1Validation"`
  		V2                        *V2            `json:"v2"`
 +		PQConsensusBlock          *big.Int       `json:"pqConsensusBlock"`
 +		PQTxBlock                 *big.Int       `json:"pqTxBlock"`
++		PQQCPruneBlock            *big.Int       `json:"pqQCPruneBlock"`
  	}
  	var decoded xdpJSON
  	if err := json.Unmarshal(data, &decoded); err != nil {
-@@ -91,6 +105,8 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
+@@ -91,6 +112,9 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
  	}
  	c.SkipV1Validation = decoded.SkipV1Validation
  	c.V2 = decoded.V2
 +	c.PQConsensusBlock = decoded.PQConsensusBlock
 +	c.PQTxBlock = decoded.PQTxBlock
++	c.PQQCPruneBlock = decoded.PQQCPruneBlock
  	c.json.capture(raw)
  
  	return nil
-@@ -363,6 +379,12 @@ func (c *XDPoSConfig) Clone() *XDPoSConfig {
+@@ -363,6 +387,15 @@ func (c *XDPoSConfig) Clone() *XDPoSConfig {
  	}
  	clone := *c
  	clone.V2 = c.V2.Clone()
++	if c.PQQCPruneBlock != nil {
++		clone.PQQCPruneBlock = new(big.Int).Set(c.PQQCPruneBlock)
++	}
 +	if c.PQConsensusBlock != nil {
 +		clone.PQConsensusBlock = new(big.Int).Set(c.PQConsensusBlock)
 +	}
@@ -4575,10 +5359,14 @@ index 2f1c701be..053a908a9 100644
  	clone.json = c.json.clone()
  	return &clone
  }
-@@ -407,6 +429,10 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
+@@ -407,6 +440,14 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
  		log.Warn("[XDPoSConfigEqual] SkipV1Validation mismatch", "a.SkipV1Validation", a.SkipV1Validation, "b.SkipV1Validation", b.SkipV1Validation)
  		return false
  	}
++	if !bigEqualNil(a.PQQCPruneBlock, b.PQQCPruneBlock) {
++		log.Warn("[XDPoSConfigEqual] PQQCPruneBlock mismatch", "a.PQQCPruneBlock", a.PQQCPruneBlock, "b.PQQCPruneBlock", b.PQQCPruneBlock)
++		return false
++	}
 +	if !bigEqualNil(a.PQConsensusBlock, b.PQConsensusBlock) {
 +		log.Warn("[XDPoSConfigEqual] PQConsensusBlock mismatch", "a.PQConsensusBlock", a.PQConsensusBlock, "b.PQConsensusBlock", b.PQConsensusBlock)
 +		return false
@@ -4586,7 +5374,7 @@ index 2f1c701be..053a908a9 100644
  	return V2Equal(a.V2, b.V2)
  }
  
-@@ -489,7 +515,7 @@ func (c *XDPoSConfig) String() string {
+@@ -489,7 +530,7 @@ func (c *XDPoSConfig) String() string {
  		return "XDPoSConfig: <nil>"
  	}
  
@@ -4595,10 +5383,13 @@ index 2f1c701be..053a908a9 100644
  }
  
  // Description returns a human-readable description of XDPoSConfig
-@@ -509,6 +535,9 @@ func (c *XDPoSConfig) Description(indent int) string {
+@@ -509,6 +550,12 @@ func (c *XDPoSConfig) Description(indent int) string {
  	banner += fmt.Sprintf("%s- MaxMasternodesV2: %v\n", prefix, c.MaxMasternodesV2)
  	banner += fmt.Sprintf("%s- FoundationWalletAddr: %v\n", prefix, c.FoundationWalletAddr.Hex())
  	banner += fmt.Sprintf("%s- SkipV1Validation: %v\n", prefix, c.SkipV1Validation)
++	if c.PQQCPruneBlock != nil {
++		banner += fmt.Sprintf("%s- PQQCPruneBlock: %v\n", prefix, c.PQQCPruneBlock)
++	}
 +	if c.PQConsensusBlock != nil {
 +		banner += fmt.Sprintf("%s- PQConsensusBlock: %v\n", prefix, c.PQConsensusBlock)
 +	}
@@ -4769,6 +5560,50 @@ index 000000000..8159d4d9d
 +	if !XDPoSConfigEqual(&c, clone) {
 +		t.Fatal("equal configs compare unequal")
 +	}
++}
+diff --git a/params/config_xdpos_qcprune.go b/params/config_xdpos_qcprune.go
+new file mode 100755
+index 000000000..e6caf6ee0
+--- /dev/null
++++ b/params/config_xdpos_qcprune.go
+@@ -0,0 +1,38 @@
++// Copyright 2026 The XDPoSChain Authors
++// This file is part of the XDPoSChain library.
++//
++// The XDPoSChain library is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Lesser General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++
++package params
++
++import (
++	"errors"
++	"fmt"
++)
++
++var ErrInvalidPQQCPruneBlock = errors.New("invalid XDPoS.PQQCPruneBlock")
++
++// CheckPQQCPruneBlock validates the prunable-QC fork height. It needs the
++// post-quantum fork, since only post-quantum QCs carry a SigRoot.
++func (c *XDPoSConfig) CheckPQQCPruneBlock() error {
++	if c == nil || c.PQQCPruneBlock == nil {
++		return nil
++	}
++	if !c.PQQCPruneBlock.IsUint64() || c.PQQCPruneBlock.Sign() <= 0 {
++		return fmt.Errorf("%w: %v is not a positive block number", ErrInvalidPQQCPruneBlock, c.PQQCPruneBlock)
++	}
++	if c.PQConsensusBlock == nil {
++		return fmt.Errorf("%w: it needs XDPoS.PQConsensusBlock", ErrInvalidPQQCPruneBlock)
++	}
++	return nil
++}
++
++// IsPQQCPrune reports whether a header at number must carry SigRoot in its
++// post-quantum QC (and so hashes without the QC's signatures).
++func (c *XDPoSConfig) IsPQQCPrune(number uint64) bool {
++	return c != nil && c.PQQCPruneBlock != nil && c.PQQCPruneBlock.IsUint64() &&
++		c.PQQCPruneBlock.Sign() > 0 && number >= c.PQQCPruneBlock.Uint64()
 +}
 diff --git a/params/protocol_params_pq.go b/params/protocol_params_pq.go
 new file mode 100755
