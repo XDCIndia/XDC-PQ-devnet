@@ -80,7 +80,7 @@ network as plain `xpq up` / `xpq add` commands. Without a terminal the menus bec
 | `masternode` | new account (+ PQ key); n1 stakes it and registers the key in the background, it joins the committee at a coming epoch switch |
 | `full` | verifies every block, prunes old state |
 | `archive` | keeps all state (the old `follower`, still accepted) |
-| `rpc` | archive with JSON-RPC and WebSocket on 0.0.0.0 (WS port 41700+k); devnets only |
+| `rpc` | archive with JSON-RPC and WebSocket on 0.0.0.0 (WS port 41800+k); devnets only |
 
 | Scheme | `--scheme` | Clients |
 |---|---|---|
@@ -111,7 +111,7 @@ For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ
 | ~1810 | `xpq` registers every masternode's ML-DSA key (automatic) |
 | 2700 | XDPoS V2 (HotStuff-style QCs, ECDSA) |
 | 3150 | PQ fork: from the next epoch every vote, timeout, QC and TC is ML-DSA-44 (QCs ≈ n × 2,420 B + signer bitmap) |
-| optional `XDPoS.pqTxBlock` | PQ accounts: PQ transactions (type 0x50) and verify precompiles (`xpq up --chain-id ID --pq-tx-block N`) |
+| optional `XDPoS.pqTxBlock` | PQ accounts: PQ transactions (type 0x50) and verify precompiles (`xpq up --pq-tx-block N`) |
 | optional `XDPoS.pqQCPruneBlock` | QC signature pruning: from here headers carry `SigRoot` and the block hash leaves out QC signatures (see below) |
 
 A masternode added with `xpq add --role masternode` is proposed with the minimum stake by the
@@ -190,11 +190,21 @@ block two epochs before the fork. Full design: [docs/pq-consensus-design.md](doc
 
 Each patch starts with its base commit; `xpq build` applies it for you.
 
-## Notes and known traps (handled by xpq)
+## Notes and known traps
 
-- Genesis masternodes start unpeered until staking is enabled, then mesh (XDC enables staking only when not syncing).
-- oldxdc gets `--miner-gaslimit 42000000` (its 50M default makes every one of its turns fail).
+Fixed (2026-12-12):
+- Genesis masternodes start peered. The old "start unpeered, wait for staking, then mesh" step is gone:
+  xdc and oldxdc start staking on a peered start, on a restart while behind, and with `--bootnodes` (tested).
+- oldxdc keeps the parent block's gas limit unless `--miner-gaslimit` is given (`clients/oldxdc-pq.patch`).
+  Its old 50M default made every one of its turns fail on a 42M chain. Rebuild oldxdc to get it.
+- Ports: each node takes the first free port slot (P2P `XPQ_PORT_BASE`+k, RPC +100+k, WS +800+k, k < 40)
+  and `xpq` names the port when something else holds it. oldxdc's default WebSocket on 0.0.0.0:8546 no
+  longer stops a second oldxdc node from starting.
+- Logs: a log keeper trims any `node.log` over 200 MB to its last 20 MB (`node.log.1`) every 5 minutes
+  (`XPQ_LOG_MAX_MB`, `XPQ_LOG_KEEP_MB`). Full disks from logs halted our devnets twice.
+
+Still open:
 - erigon runs with `--snap.stop` (recsplit collision loop on XDC transaction segments) and cannot be a masternode.
-- Restart nodes one at a time; a whole-committee cold restart can halt a geth-majority network.
+- Restart nodes one at a time; a whole-committee cold restart can halt a geth-majority network (geth #2111).
 - `xpq` refuses to start below 3 GB free disk (`XPQ_MIN_FREE_MB`): a full disk halts the chain.
-- Ports: node k uses P2P 41000+k and RPC 41100+k (`XPQ_PORT_BASE`). Data lives in `.xpq/` (`XPQ_HOME`).
+- Data lives in `.xpq/` (`XPQ_HOME`).

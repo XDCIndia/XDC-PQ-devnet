@@ -21,7 +21,7 @@ LIB="python3 $REPO/lib/xpqlib.py"
 XPQ_HOME=${XPQ_HOME:-$REPO/.xpq}
 BIN_DIR=$XPQ_HOME/bin
 [ -x "$XPQ_HOME/go/bin/go" ] && export PATH=$XPQ_HOME/go/bin:$PATH GOTOOLCHAIN=local   # Go fetched by install.sh
-PORT_BASE=${XPQ_PORT_BASE:-41000}   # node k: p2p PORT_BASE+k, rpc +100, authrpc +300, misc +400/+500, erigon extra p2p +600+5k..
+PORT_BASE=${XPQ_PORT_BASE:-41000}   # node slot k (<40): p2p PORT_BASE+k, rpc +100, authrpc +300, misc +400/+500, erigon p2p +600+5k..+3, ws +800
 MIN_FREE_MB=${XPQ_MIN_FREE_MB:-3072}
 CLIENTS="xdc oldxdc geth erigon"
 ROLES="masternode full archive rpc"
@@ -169,6 +169,7 @@ pqkey_calldata() { # bin dir
 # full command line of a node
 client_args() { # dir -> fills ARGS
   local d=$1; EXTRA_ARGS=""; node_env "$d"
+  local S=${SLOT:-$IDX}
   local nat="extip:${PUBLIC_IP:-127.0.0.1}" seal=0 gc=archive host=127.0.0.1 pqargs=()
   if [ "$ROLE" = masternode ] && [ -f "$d/staked" ]; then
     if [ "${SCHEME:-mldsa}" = ecdsa ]; then seal=1
@@ -182,27 +183,31 @@ client_args() { # dir -> fills ARGS
       ARGS=(--datadir "$d" --networkid "$CHAIN_ID" --port "$P2P" --nat "$nat" --nodiscover --maxpeers 25
         --http --http-addr "$host" --http-port "$RPC" --http-api eth,net,web3,admin,XDPoS,debug,txpool
         --syncmode full --gcmode "$gc" --verbosity 3)
-      [ "$ROLE" = rpc ] && ARGS+=(--http-vhosts '*' --http-corsdomain '*'
-        --ws --ws-addr 0.0.0.0 --ws-port $((PORT_BASE + 700 + IDX)) --ws-api eth,net,web3,XDPoS --ws-origins '*')
+      # oldxdc turns WebSocket on by default (0.0.0.0:8546), so a second node on the
+      # same machine failed to start: every node gets its slot's WS port, local only
+      if [ "$ROLE" = rpc ]; then
+        ARGS+=(--http-vhosts '*' --http-corsdomain '*'
+          --ws --ws-addr 0.0.0.0 --ws-port $((PORT_BASE + 800 + S)) --ws-api eth,net,web3,XDPoS --ws-origins '*')
+      else
+        ARGS+=(--ws-addr 127.0.0.1 --ws-port $((PORT_BASE + 800 + S)))
+      fi
       [ "$seal" = 1 ] && ARGS+=(--unlock "$ADDR" --password "$PW" --mine --miner-etherbase "$ADDR" ${pqargs[@]+"${pqargs[@]}"})
-      # oldxdc targets 50M gas by default; the chain runs at 42M -> every turn rejected
-      [ "$CLIENT" = oldxdc ] && ARGS+=(--miner-gaslimit 42000000)
       ;;
     geth)
       ARGS=(--datadir "$d" --networkid "$CHAIN_ID" --syncmode full --state.scheme=hash --gcmode "$gc"
         --port "$P2P" --nat "$nat" --nodiscover --maxpeers 25 --identity "xpq-$NAME"
         --http --http.addr "$host" --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS
-        --authrpc.port $((PORT_BASE + 300 + IDX)) --verbosity 3)
+        --authrpc.port $((PORT_BASE + 300 + S)) --verbosity 3)
       [ "$ROLE" = rpc ] && ARGS+=(--http.vhosts '*' --http.corsdomain '*'
-        --ws --ws.addr 0.0.0.0 --ws.port $((PORT_BASE + 700 + IDX)) --ws.api eth,net,web3,XDPoS --ws.origins '*')
+        --ws --ws.addr 0.0.0.0 --ws.port $((PORT_BASE + 800 + S)) --ws.api eth,net,web3,XDPoS --ws.origins '*')
       [ "$seal" = 1 ] && ARGS+=(--mine --miner.etherbase "$ADDR" --unlock "$ADDR" --password "$PW" ${pqargs[@]+"${pqargs[@]}"})
       ;;
     erigon)
       ARGS=(--datadir "$d" --chain "$NET/genesis.json" --networkid "$CHAIN_ID"
-        --port "$P2P" --p2p.allowed-ports "$P2P,$(seq -s, $((PORT_BASE + 600 + IDX * 5)) $((PORT_BASE + 603 + IDX * 5)))" --nat "$nat" --nodiscover --maxpeers 25 --identity "xpq-$NAME"
+        --port "$P2P" --p2p.allowed-ports "$P2P,$(seq -s, $((PORT_BASE + 600 + S * 5)) $((PORT_BASE + 603 + S * 5)))" --nat "$nat" --nodiscover --maxpeers 25 --identity "xpq-$NAME"
         --http --http.addr "$host" --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS,erigon
-        --authrpc.port $((PORT_BASE + 300 + IDX)) --torrent.port $((PORT_BASE + 400 + IDX))
-        --private.api.addr "127.0.0.1:$((PORT_BASE + 500 + IDX))" --mcp.disable
+        --authrpc.port $((PORT_BASE + 300 + S)) --torrent.port $((PORT_BASE + 400 + S))
+        --private.api.addr "127.0.0.1:$((PORT_BASE + 500 + S))" --mcp.disable
         --no-downloader --snap.stop --prune.mode "$gc" --batchSize 128M --miner.gaslimit 42000000
         --verbosity 3)
       [ "$ROLE" = rpc ] && ARGS+=(--http.vhosts '*' --http.corsdomain '*' --ws)
@@ -230,6 +235,10 @@ start_node() { # dir [peer=1]
   running "$d" && return 0
   client_args "$d"; node_env "$d"
   need_bin "$BIN" "$CLIENT"
+  local busy
+  busy=$($LIB portsbusy $(slot_ports "${SLOT:-$IDX}")) || true
+  [ -z "$busy" ] || die "$NAME: port(s) $busy already in use by another program (stop it, or move this network with XPQ_PORT_BASE)"
+  logkeeper_ensure
   if command -v setsid >/dev/null; then
     setsid nohup "$BIN" "${ARGS[@]}" >> "$d/node.log" 2>&1 < /dev/null &
   else
@@ -265,10 +274,25 @@ stop_node() {
   rm -f "$d/pid"
 }
 
+slot_ports() { # slot -> every port a node in that slot may open
+  local k=$1
+  echo $((PORT_BASE + k)) $((PORT_BASE + 100 + k)) $((PORT_BASE + 300 + k)) $((PORT_BASE + 400 + k)) \
+    $((PORT_BASE + 500 + k)) $((PORT_BASE + 800 + k)) $(seq $((PORT_BASE + 600 + k * 5)) $((PORT_BASE + 603 + k * 5)))
+}
+used_slots() { local d; for d in $(node_dirs); do (node_env "$d"; echo "${SLOT:-$IDX}"); done; }
 new_node_dir() { # client role bin -> creates dir, prints it
-  local client=$1 role=$2 bin=$3 idx name d
+  local client=$1 role=$2 bin=$3 idx name d slot used idx_slot
   idx=$(( $(node_dirs | wc -l) + 1 ))
   while [ -d "$NET/nodes/n$idx" ]; do idx=$((idx + 1)); done
+  # first port slot from idx on that no node of this network holds and no other
+  # program listens on (slots stay below 40: erigon takes 4 ports per slot from +600, WS is +800+slot)
+  used=" $(used_slots | tr '\n' ' ') "; slot=$idx
+  local u; for u in $used; do [ "$u" -ge "$slot" ] && slot=$((u + 1)); done
+  idx_slot=$slot
+  while case $used in *" $slot "*) true ;; *) false ;; esac || [ -n "$($LIB portsbusy $(slot_ports "$slot"))" ]; do
+    slot=$((slot + 1)); [ "$slot" -lt 40 ] || die "no free port slot below 40 (set XPQ_PORT_BASE to another range)"
+  done
+  [ "$slot" = "$idx_slot" ] || say "n$idx: ports of slot $idx_slot are busy, using slot $slot (p2p $((PORT_BASE + slot)), rpc $((PORT_BASE + 100 + slot)))" >&2
   name=n$idx; d=$NET/nodes/$name
   mkdir -p "$d"
   cat > "$d/node.env" <<EOF
@@ -277,12 +301,40 @@ CLIENT=$client
 ROLE=$role
 BIN=$bin
 IDX=$idx
-P2P=$((PORT_BASE + idx))
-RPC=$((PORT_BASE + 100 + idx))
+SLOT=$slot
+P2P=$((PORT_BASE + slot))
+RPC=$((PORT_BASE + 100 + slot))
 ADDR=
 EOF
   echo "$d"
 }
+
+# node.log files are appended to (O_APPEND), so they can be trimmed in place while
+# the node runs. Two of our outages were disks filled by logs.
+LOG_MAX_MB=${XPQ_LOG_MAX_MB:-200}
+LOG_KEEP_MB=${XPQ_LOG_KEEP_MB:-20}
+logkeeper_ensure() {
+  local pf=$NET/logkeeper.pid
+  [ -f "$pf" ] && kill -0 "$(cat "$pf")" 2>/dev/null && return 0
+  bg "$NET/logkeeper.log" "$0" _logkeeper
+  echo $! > "$pf"
+}
+cmd__logkeeper() { # every 5 min: node.log over LOG_MAX_MB -> last LOG_KEEP_MB kept in node.log.1, node.log emptied
+  net_env
+  local d f mb
+  while true; do
+    for d in $(node_dirs); do
+      f=$d/node.log; [ -f "$f" ] || continue
+      mb=$(( $(wc -c < "$f") / 1048576 ))
+      if [ "$mb" -ge "$LOG_MAX_MB" ]; then
+        tail -c $((LOG_KEEP_MB * 1048576)) "$f" > "$f.1" && : > "$f"
+        echo "$(date -u +%FT%TZ) trimmed $f (${mb} MB, last ${LOG_KEEP_MB} MB kept in node.log.1)"
+      fi
+    done
+    sleep "${XPQ_LOGKEEPER_INTERVAL:-300}"
+  done
+}
+logkeeper_stop() { local pf=$NET/logkeeper.pid; [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null; rm -f "$pf"; return 0; }
 set_addr() { sed -i.bak "s/^ADDR=.*/ADDR=$2/" "$1/node.env" && rm -f "$1/node.env.bak"; }
 
 # --------------------------------------------------------------------------
@@ -367,13 +419,17 @@ EOF
     set_addr "$d" "$addr"; touch "$d/staked"      # genesis masternodes are staked by the genesis
     say "  n$i $addr"
   done
-  # XDC enables staking only when it is not syncing at start-up: start all
-  # masternodes unpeered, wait for "Enabled staking node", then mesh them.
-  for d in $(node_dirs); do start_node "$d" 0; done
+  # Start peered. The clients only postpone the masternode check while they
+  # sync (verified 2026-12-12 with xdc and oldxdc: peered start, restart while
+  # behind, restart with bootnodes all start staking), so the old start-unpeered-
+  # then-mesh dance is gone. The wait below only reports a node that did not.
+  for d in $(node_dirs); do start_node "$d"; done
+  local late=""
   for d in $(node_dirs); do
-    for _ in $(seq 1 180); do grep -q -a "Enabled staking node" "$d/node.log" && break; sleep 1; done
+    for _ in $(seq 1 120); do grep -q -a "Enabled staking node" "$d/node.log" && break; sleep 1; done
+    grep -q -a "Enabled staking node" "$d/node.log" || late="$late $(basename "$d")"
   done
-  for d in $(node_dirs); do peer_node "$d"; done
+  [ -z "$late" ] || say "WARNING:$late did not start staking within 2 minutes (see its node.log; './xpq restart <node>' retries)"
   if [ "$scheme" != ecdsa ]; then
     # register the genesis masternodes' PQ keys as soon as the registry is usable
     bg "$NET/autoregister.log" "$0" _autoregister
@@ -755,7 +811,7 @@ pick_nodes() { # [name] -> dirs
   if [ -n "${1:-}" ]; then [ -d "$NET/nodes/$1" ] || die "no node '$1'"; echo "$NET/nodes/$1"; else node_dirs; fi
 }
 cmd_stop() { net_env; local d; for d in $(pick_nodes "${1:-}"); do stop_node "$d"; say "stopped $(basename "$d")"; done; }
-cmd_down() { net_env; (cmd_explorer stop >/dev/null 2>&1 || true); cmd_stop; say "network stopped; data kept (./xpq start resumes, ./xpq reset deletes)"; }
+cmd_down() { net_env; (cmd_explorer stop >/dev/null 2>&1 || true); cmd_stop; logkeeper_stop; say "network stopped; data kept (./xpq start resumes, ./xpq reset deletes)"; }
 cmd_start() {
   net_env; guard_disk; local d
   # one at a time: a whole-committee cold restart can halt a geth-majority net
@@ -768,6 +824,7 @@ cmd_reset() {
   [ "${1:-}" = "--yes" ] || { read -r -p "delete all node data in $NET? [y/N] " a; [ "$a" = y ] || exit 1; }
   (cmd_explorer stop >/dev/null 2>&1 || true)
   for d in $(node_dirs); do stop_node "$d"; done
+  logkeeper_stop
   rm -rf "$NET"; say "deleted $NET"
 }
 
@@ -955,7 +1012,7 @@ cmd_help() {
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  new|build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|tools|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
+  new|build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|tools|help|_autoregister|_logkeeper) "cmd_${cmd//-/_}" "$@" ;;
   -h|--help) cmd_help ;;
   *) die "unknown command '$cmd' (./xpq help)" ;;
 esac

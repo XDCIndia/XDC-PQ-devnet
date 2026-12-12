@@ -202,6 +202,24 @@ def cmd_mkgenesis(template, out, chain_id, owner, signers, scheme="mldsa", times
     print(f"genesis: chain {chain_id}, {len(cands)} masternodes, owner 0x{owner}, scheme {scheme}")
 
 
+def cmd_portsbusy(*ports):
+    """Print the ports among `ports` that something already listens on (TCP)."""
+    import socket
+    busy = []
+    for p in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # like the clients themselves: a port held only by closed (TIME_WAIT) sockets is free
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", int(p)))
+        except OSError:
+            busy.append(p)
+        finally:
+            s.close()
+    if busy:
+        print(" ".join(busy))
+
+
 def cmd_wait_rpc(url, secs):
     end = time.time() + float(secs)
     while time.time() < end:

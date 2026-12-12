@@ -190,7 +190,7 @@ index 0000000..f0f8a4e
 +	return nil
 +}
 diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
-index 0438535..c309916 100644
+index 0438535..b7e517c 100644
 --- a/cmd/utils/flags.go
 +++ b/cmd/utils/flags.go
 @@ -344,6 +344,16 @@ var (
@@ -219,6 +219,18 @@ index 0438535..c309916 100644
  	setGPO(ctx, &cfg.GPO)
  	setTxPool(ctx, &cfg.TxPool)
  	setEthash(ctx, cfg)
+@@ -1545,7 +1557,10 @@ func RegisterXDCXService(stack *node.Node, cfg *XDCx.Config) (*XDCx.XDCX, *XDCxl
+ // SetupNetwork configures the system for either the main net or some test network.
+ func SetupNetwork(ctx *cli.Context) {
+ 	// TODO(fjl): move target gas limit into config
+-	params.TargetGasLimit = ctx.Uint64(MinerGasLimitFlag.Name)
++	if ctx.IsSet(MinerGasLimitFlag.Name) {
++		params.TargetGasLimit = ctx.Uint64(MinerGasLimitFlag.Name)
++		params.TargetGasLimitSet = true
++	}
+ }
+ 
+ // SetupMetrics configures the metrics system.
 diff --git a/consensus/XDPoS/XDPoS.go b/consensus/XDPoS/XDPoS.go
 index 4d98085..e0d973e 100644
 --- a/consensus/XDPoS/XDPoS.go
@@ -2980,6 +2992,26 @@ index eb5ffad..ef76977 100644
  golang.org/x/xerrors v0.0.0-20190717185122-a985d3407aa7/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
  golang.org/x/xerrors v0.0.0-20191204190536-9bdfabe68543/go.mod h1:I/5z698sn9Ka8TeJc9MKroUUfqBBauWjQqLJ2OPfmY0=
  golang.org/x/xerrors v0.0.0-20200804184101-5ec99f83aff1 h1:go1bK/D/BFZV2I8cIQd1NKEZ+0owSTG1fDTci4IqFcE=
+diff --git a/miner/worker.go b/miner/worker.go
+index dc2a61a..b38ace8 100644
+--- a/miner/worker.go
++++ b/miner/worker.go
+@@ -706,10 +706,14 @@ func (w *worker) commitNewWork() {
+ 	}
+ 
+ 	num := parent.Number()
++	gasLimit := parent.GasLimit()
++	if params.TargetGasLimitSet {
++		gasLimit = params.TargetGasLimit
++	}
+ 	header := &types.Header{
+ 		ParentHash: parent.Hash(),
+ 		Number:     num.Add(num, common.Big1),
+-		GasLimit:   params.TargetGasLimit,
++		GasLimit:   gasLimit,
+ 		Extra:      w.extra,
+ 		Time:       big.NewInt(tstamp),
+ 	}
 diff --git a/params/config.go b/params/config.go
 index 957cd0f..be6a08a 100644
 --- a/params/config.go
@@ -3383,3 +3415,23 @@ index 0000000..8159d4d
 +		t.Fatal("equal configs compare unequal")
 +	}
 +}
+diff --git a/params/protocol_params.go b/params/protocol_params.go
+index 364b6ef..cf8d0df 100644
+--- a/params/protocol_params.go
++++ b/params/protocol_params.go
+@@ -19,8 +19,13 @@ package params
+ import "math/big"
+ 
+ var (
+-	TargetGasLimit  uint64 = XDCGenesisGasLimit // The artificial target
+-	V2TestsGasLimit uint64 = 1200000000         // The gas limit used in the v2 consensus tests
++	TargetGasLimit uint64 = XDCGenesisGasLimit // The artificial target
++	// TargetGasLimitSet is true when --miner-gaslimit was given. Without it the
++	// miner keeps the parent block's gas limit, so a node never proposes a limit
++	// the rest of the network rejects (the old 50M flag default broke every turn
++	// on a 42M chain).
++	TargetGasLimitSet bool
++	V2TestsGasLimit   uint64 = 1200000000 // The gas limit used in the v2 consensus tests
+ )
+ 
+ const (
