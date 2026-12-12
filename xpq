@@ -83,7 +83,36 @@ role_label() {
 check_role() { # client role
   case $2 in masternode|full|archive|rpc) ;; follower) ;; *) die "--role must be one of: $ROLES" ;; esac
   [ "$1" = erigon ] && [ "$2" = masternode ] && die "erigon cannot be a masternode (full, archive or rpc)"
+  [ "$1" = custom ] && [ "$2" = masternode ] && die "a custom client joins as a follower (xpq cannot stake or key an unknown client)"
   return 0
+}
+
+# --- your own client (--client custom) ------------------------------------
+# xpq knows the flags of xdc, oldxdc, geth and erigon. Any other client is run from
+# a start-command template: --bin is the binary, --args its arguments with these
+# placeholders (no spaces inside one argument):
+#   {datadir} {chainid} {p2p} {rpc} {ws} {authrpc} {genesis} {bootnodes} {nat} {name}
+# --init (optional) is run once before the first start, e.g. "init --datadir {datadir} {genesis}".
+CUSTOM_ARGS_EXAMPLE='--datadir {datadir} --networkid {chainid} --port {p2p} --bootnodes {bootnodes} --http --http.addr 127.0.0.1 --http.port {rpc} --http.api eth,net,web3,admin'
+CUSTOM_INIT_EXAMPLE='init --datadir {datadir} {genesis}'
+expand_template() { # dir template -> fills TPL_ARGS
+  local d=$1 t=$2 S boot
+  node_env "$d"; S=${SLOT:-$IDX}
+  boot=$(peer_enodes "$NAME" | paste -sd, -)
+  # no peers yet (first node): drop "--flag {bootnodes}" / "--flag={bootnodes}" whole,
+  # so the flag does not swallow the next argument
+  [ -n "$boot" ] || t=$(sed -E 's/(^|[[:space:]])[^[:space:]]+([[:space:]]+|=)\{bootnodes\}//g' <<<"$t")
+  t=${t//\{datadir\}/$d}
+  t=${t//\{chainid\}/$CHAIN_ID}
+  t=${t//\{p2p\}/$P2P}
+  t=${t//\{rpc\}/$RPC}
+  t=${t//\{ws\}/$((PORT_BASE + 800 + S))}
+  t=${t//\{authrpc\}/$((PORT_BASE + 300 + S))}
+  t=${t//\{genesis\}/$NET/genesis.json}
+  t=${t//\{bootnodes\}/$boot}
+  t=${t//\{nat\}/extip:${PUBLIC_IP:-127.0.0.1}}
+  t=${t//\{name\}/xpq-$NAME}
+  read -r -a TPL_ARGS <<<"$t"
 }
 need_bin() {
   [ -x "$1" ] || die "no $2 binary at $1 - run './xpq build $2' or pass --bin /path/to/binary (or set XPQ_$(basename "$1" | tr a-z- A-Z_)_BIN)"
@@ -141,6 +170,8 @@ client_init() { # client bin dir genesis
     xdc|oldxdc) "$2" --datadir "$3" init "$4" ;;
     geth)       "$2" init --datadir "$3" --state.scheme=hash "$4" ;;
     erigon)     true ;;                       # erigon reads --chain at start
+    custom)     ( . "$3/node.env"; [ -z "${CUSTOM_INIT:-}" ] && exit 0
+                  expand_template "$3" "$CUSTOM_INIT"; "$2" "${TPL_ARGS[@]}" ) ;;
   esac > "$3/init.log" 2>&1 || { tail -5 "$3/init.log"; die "init failed for $3"; }
 }
 
@@ -214,8 +245,11 @@ client_args() { # dir -> fills ARGS
       local sp; sp=$(peer_enodes "$NAME" | paste -sd, -)
       [ -n "$sp" ] && ARGS+=(--staticpeers "$sp")
       ;;
+    custom)
+      expand_template "$d" "$CUSTOM_ARGS"; ARGS=("${TPL_ARGS[@]}")
+      ;;
   esac
-  [ -n "${STATS:-}" ] && ARGS+=(--ethstats "xpq-$NAME:$STATS")
+  [ -n "${STATS:-}" ] && [ "$CLIENT" != custom ] && ARGS+=(--ethstats "xpq-$NAME:$STATS")
   # per-node extra client flags, e.g. EXTRA_ARGS="--pq.qcprune" in node.env
   [ -n "${EXTRA_ARGS:-}" ] && read -r -a _extra <<<"$EXTRA_ARGS" && ARGS+=("${_extra[@]}")
   return 0
@@ -487,6 +521,14 @@ cmd__autoregister() {
 
 usage_add() { cat <<'EOF'
 ./xpq add --client xdc|oldxdc|geth|erigon --role masternode|full|archive|rpc [--count K] [--bin PATH] [--wait]
+./xpq add --client custom --bin PATH --args 'TEMPLATE' [--init 'TEMPLATE'] [--role archive|full|rpc]
+
+Your own client: --args is its start command after the binary, with placeholders
+{datadir} {chainid} {p2p} {rpc} {ws} {authrpc} {genesis} {bootnodes} {nat} {name}
+(one argument per word). Example:
+  --args '--datadir {datadir} --networkid {chainid} --port {p2p} --bootnodes {bootnodes} --http --http.port {rpc} --http.api eth,net,web3,admin'
+  --init 'init --datadir {datadir} {genesis}'
+Its RPC must answer eth_blockNumber on {rpc}; admin_nodeInfo/admin_addPeer are used if present.
 
 Adds K nodes to the network in .xpq and peers them with every running node.
   masternode  new account (+ PQ key); n1 (the genesis owner) stakes it and
@@ -502,21 +544,33 @@ foreground instead.
 EOF
 }
 cmd_add() {
-  local client="" role=archive count=1 bin="" wait=0
+  local client="" role=archive count=1 bin="" wait=0 cargs="" cinit=""
   while [ $# -gt 0 ]; do case $1 in
     --client) client=$2; shift 2 ;; --role) role=$2; shift 2 ;; --count) count=$2; shift 2 ;;
-    --bin) bin=$2; shift 2 ;; --wait) wait=1; shift ;; -h|--help) usage_add; return ;; *) die "unknown flag $1 (./xpq help add)" ;; esac; done
+    --bin) bin=$2; shift 2 ;; --wait) wait=1; shift ;; --args) cargs=$2; shift 2 ;; --init) cinit=$2; shift 2 ;;
+    -h|--help) usage_add; return ;; *) die "unknown flag $1 (./xpq help add)" ;; esac; done
   [ -n "$client" ] || { usage_add; exit 1; }
-  build_spec "$client" >/dev/null
   [ "$role" = follower ] && role=archive
   check_role "$client" "$role"
   [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -ge 1 ] || die "--count must be a positive number"
   net_env; guard_disk
-  case " $(scheme_clients "$SCHEME") " in *" $client "*) ;; *) die "$client does not implement $(scheme_label "$SCHEME") (use: $(scheme_clients "$SCHEME"))" ;; esac
-  bin=$(client_bin "$client" "$bin"); need_bin "$bin" "$client"
+  if [ "$client" = custom ]; then
+    [ -n "$bin" ] || die "--client custom needs --bin (the client binary)"
+    [ -n "$cargs" ] || die "--client custom needs --args (its start command with placeholders, see ./xpq help add)"
+    case $cargs in *"{rpc}"*) ;; *) die "--args must contain {rpc}: xpq talks to the node over JSON-RPC on that port" ;; esac
+    [ -x "$bin" ] || bin=$(command -v "$bin" || true)
+    [ -n "$bin" ] && [ -x "$bin" ] || die "--bin: no executable found"
+  else
+    build_spec "$client" >/dev/null
+    case " $(scheme_clients "$SCHEME") " in *" $client "*) ;; *) die "$client does not implement $(scheme_label "$SCHEME") (use: $(scheme_clients "$SCHEME"))" ;; esac
+    bin=$(client_bin "$client" "$bin"); need_bin "$bin" "$client"
+  fi
   local k d addr
   for k in $(seq 1 "$count"); do
     d=$(new_node_dir "$client" "$role" "$bin"); node_env "$d"
+    if [ "$client" = custom ]; then
+      printf 'CUSTOM_ARGS=%q\nCUSTOM_INIT=%q\n' "$cargs" "$cinit" >> "$d/node.env"; node_env "$d"
+    fi
     client_init "$client" "$bin" "$d" "$NET/genesis.json"
     if [ "$role" = masternode ]; then
       addr=$(account_new "$client" "$bin" "$d"); [ -n "$addr" ] || die "account creation failed for $NAME"
@@ -610,11 +664,92 @@ ask() { # prompt default validator-regex -> ASK_VAL
 }
 have_bin() { [ -x "$(client_bin "$1" "" "$2")" ]; }
 
+PICK_CLIENT="" PICK_BIN="" PICK_ARGS="" PICK_INIT=""
+pick_client() { # title scheme -> PICK_* (a built-in client, or your own binary + start command)
+  local title=$1 scheme=$2 c cl=() cs=()
+  for c in $(scheme_clients "$scheme"); do
+    cs+=("$c")
+    if have_bin "$c" "$scheme"; then cl+=("$c"); else cl+=("!$c  - not built: ./xpq build $c"); fi
+  done
+  cs+=(custom); cl+=("My own client (binary + start command)")
+  menu "$title" 0 "${cl[@]}"
+  PICK_CLIENT=${cs[$MENU_IDX]} PICK_BIN="" PICK_ARGS="" PICK_INIT=""
+  [ "$PICK_CLIENT" = custom ] || return 0
+  while true; do
+    ask "Path to your client binary" "" '.+'
+    PICK_BIN=$ASK_VAL; [ -x "$PICK_BIN" ] || PICK_BIN=$(command -v "$PICK_BIN" || true)
+    [ -n "$PICK_BIN" ] && [ -x "$PICK_BIN" ] && break
+    echo "  no executable at $ASK_VAL" >&2
+  done
+  printf '\n  Start arguments after the binary. Placeholders: {datadir} {chainid} {p2p} {rpc} {ws}\n  {authrpc} {genesis} {bootnodes} {nat} {name}. Enter keeps the example (geth-style flags).\n' >&2
+  while true; do
+    ask "Arguments" "$CUSTOM_ARGS_EXAMPLE" '.+'
+    case $ASK_VAL in *"{rpc}"*) PICK_ARGS=$ASK_VAL; break ;; esac
+    echo "  must contain {rpc}: xpq follows the node over JSON-RPC on that port" >&2
+  done
+  printf '\n  Init command run once before the first start (genesis), or "-" for none.\n' >&2
+  ask "Init arguments" "$CUSTOM_INIT_EXAMPLE" '.+'
+  [ "$ASK_VAL" = - ] || PICK_INIT=$ASK_VAL
+}
+pick_role() { # client [allow-masternode] -> PICK_ROLE
+  local c=$1 r roles=() rl=()
+  for r in $ROLES; do
+    [ "$r" = masternode ] && { [ "${2:-1}" = 1 ] && [ "$c" != erigon ] && [ "$c" != custom ] || continue; }
+    roles+=("$r"); rl+=("$(role_label "$r")")
+  done
+  menu "Role for $c" 0 "${rl[@]}"; PICK_ROLE=${roles[$MENU_IDX]}
+}
+q() { printf '%q' "$1"; }
+
+wizard_join() {
+  local nets=() nl=() f id name chain scheme genesis="" boot="" net=""
+  for f in "$REPO"/networks/*/network.json; do
+    [ -f "$f" ] || continue
+    id=$(basename "$(dirname "$f")")
+    name=$(python3 -c "import json,sys;j=json.load(open(sys.argv[1]));print(j.get('name',''))" "$f")
+    nets+=("$id"); nl+=("$id  $name")
+  done
+  nets+=(other); nl+=("Another network (genesis file + bootnodes from its operator)")
+  menu "1/4  Which network?" 0 "${nl[@]}"
+  net=${nets[$MENU_IDX]}
+  scheme=mldsa
+  if [ "$net" = other ]; then
+    while true; do ask "Genesis file" "" '.+'; genesis=$ASK_VAL; [ -f "$genesis" ] && break; echo "  no file $genesis" >&2; done
+    ask "Bootnodes (enode://...@host:port, comma-separated)" "" '^enode://'; boot=$ASK_VAL
+    local sl=() ss=() s
+    for s in $SCHEMES; do ss+=("$s"); sl+=("$(scheme_label "$s")"); done
+    menu "Its consensus signatures" 0 "${sl[@]}"; scheme=${ss[$MENU_IDX]}
+  else
+    scheme=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('scheme','mldsa'))" "$REPO/networks/$net/network.json")
+  fi
+  SCHEME=$scheme
+  pick_client "2/4  Client to run" "$scheme"
+  pick_role "$PICK_CLIENT" 1
+  local cmd=(./xpq join)
+  if [ "$net" = other ]; then cmd+=(--genesis "$genesis" --bootnodes "$boot" --scheme "$scheme"); else cmd+=(--network "$net"); fi
+  cmd+=(--client "$PICK_CLIENT" --role "$PICK_ROLE")
+  [ -n "$PICK_BIN" ] && cmd+=(--bin "$PICK_BIN")
+  [ -n "$PICK_ARGS" ] && cmd+=(--args "$PICK_ARGS")
+  [ -n "$PICK_INIT" ] && cmd+=(--init "$PICK_INIT")
+  local line="" a
+  for a in "${cmd[@]}"; do line="$line $(q "$a")"; done
+  printf '\n\033[1m3/4  Plan\033[0m\n %s\n' "$line" >&2
+  menu "4/4  Join?" 0 "Join and start syncing" "Cancel"
+  [ "$MENU_IDX" = 0 ] || die "cancelled"
+  mkdir -p "$XPQ_HOME"; echo "$line" > "$XPQ_HOME/last-plan.sh"
+  "cmd_join" "${cmd[@]:2}"
+}
+
 cmd_new() {
   local existing=0 scheme chain n gclient explorer=0 i c r cnt
-  local add_client=() add_role=() add_count=()
+  local add_client=() add_role=() add_count=() add_bin=() add_args=() add_init=()
   has_tty && trap 'printf "\033[?25h" >&2' EXIT
-  echo "xpq new - set up a post-quantum XDPoS network. Arrow keys + Enter; q quits."
+  echo "xpq new - create or join a post-quantum XDPoS network. Arrow keys + Enter; q quits."
+  if [ ! -f "$NET/net.env" ]; then
+    menu "What do you want to do?" 0 "Create a new network (pick signatures, chain id, nodes)" \
+      "Join an existing network (follow it with any client)"
+    [ "$MENU_IDX" = 1 ] && { wizard_join; return; }
+  fi
   if [ -f "$NET/net.env" ]; then
     net_env
     menu "A network already exists here (chain $CHAIN_ID, $(scheme_label "$SCHEME" | cut -d' ' -f1), $(node_dirs | wc -l | tr -d ' ') nodes)" 0 \
@@ -660,12 +795,7 @@ cmd_new() {
     gclient=${gc[$MENU_IDX]}
   fi
 
-  # 5. more nodes, any client, any role
-  local clients=() cl=() roles rl=()
-  for c in $(scheme_clients "$scheme"); do
-    clients+=("$c")
-    if have_bin "$c" "$scheme"; then cl+=("$c"); else cl+=("!$c  - not built: ./xpq build $c"); fi
-  done
+  # 5. more nodes, any client (yours too), any role
   while true; do
     echo >&2
     [ "$existing" = 0 ] && printf '  genesis: %s x %s masternode\n' "$n" "$gclient" >&2
@@ -673,15 +803,11 @@ cmd_new() {
     menu "5/5  Add more nodes?" 0 \
       "Add a node (pick client and role)" "Done - launch"
     [ "$MENU_IDX" = 1 ] && break
-    menu "Client" 0 "${cl[@]}"; c=${clients[$MENU_IDX]}
-    roles=(); rl=()
-    for r in $ROLES; do
-      [ "$c" = erigon ] && [ "$r" = masternode ] && continue
-      roles+=("$r"); rl+=("$(role_label "$r")")
-    done
-    menu "Role for $c" 0 "${rl[@]}"; r=${roles[$MENU_IDX]}
+    pick_client "Client" "$scheme"; c=$PICK_CLIENT
+    pick_role "$c" 1; r=$PICK_ROLE
     ask "How many $c $r nodes" 1 '^([1-9]|1[0-9]|20)$'; cnt=$ASK_VAL
     add_client+=("$c"); add_role+=("$r"); add_count+=("$cnt")
+    add_bin+=("$PICK_BIN"); add_args+=("$PICK_ARGS"); add_init+=("$PICK_INIT")
   done
 
   if [ "$existing" = 0 ]; then
@@ -695,7 +821,12 @@ cmd_new() {
   if [ "$existing" = 0 ]; then
     plan+=("./xpq up --chain-id $chain --scheme $scheme --masternodes $n --client $gclient${xflag[*]+ ${xflag[*]}}")
   fi
-  for i in "${!add_client[@]}"; do plan+=("./xpq add --client ${add_client[$i]} --role ${add_role[$i]} --count ${add_count[$i]}"); done
+  for i in "${!add_client[@]}"; do
+    line="./xpq add --client ${add_client[$i]} --role ${add_role[$i]} --count ${add_count[$i]}"
+    [ -n "${add_bin[$i]}" ] && line="$line --bin $(q "${add_bin[$i]}") --args $(q "${add_args[$i]}")"
+    [ -n "${add_init[$i]}" ] && line="$line --init $(q "${add_init[$i]}")"
+    plan+=("$line")
+  done
   [ ${#plan[@]} -gt 0 ] || { say "nothing to do"; return 0; }
   printf '\n\033[1mPlan\033[0m  chain %s, %s\n' "$chain" "$(scheme_label "$scheme")" >&2
   for line in "${plan[@]}"; do echo "  $line" >&2; done
@@ -708,7 +839,10 @@ cmd_new() {
     cmd_up --chain-id "$chain" --scheme "$scheme" --masternodes "$n" --client "$gclient" ${xflag[@]+"${xflag[@]}"}
   fi
   for i in "${!add_client[@]}"; do
-    cmd_add --client "${add_client[$i]}" --role "${add_role[$i]}" --count "${add_count[$i]}"
+    if [ -n "${add_bin[$i]}" ]; then
+      cmd_add --client "${add_client[$i]}" --role "${add_role[$i]}" --count "${add_count[$i]}" \
+        --bin "${add_bin[$i]}" --args "${add_args[$i]}" ${add_init[$i]:+--init "${add_init[$i]}"}
+    else cmd_add --client "${add_client[$i]}" --role "${add_role[$i]}" --count "${add_count[$i]}"; fi
   done
   [ ${#add_client[@]} -gt 0 ] && cmd_status
   return 0
@@ -733,7 +867,8 @@ cmd_stake() {
 
 usage_join() { cat <<'EOF'
 ./xpq join (--network ID | --genesis FILE --bootnodes ENODE[,ENODE]) \
-           [--client xdc|oldxdc|geth|erigon] [--role archive|full|rpc|masternode] [--bin PATH] \
+           [--client xdc|oldxdc|geth|erigon|custom] [--role archive|full|rpc|masternode] [--bin PATH] \
+           [--args 'TEMPLATE' [--init 'TEMPLATE']]   (custom: your own client, see ./xpq help add) \
            [--scheme mldsa|fndsa|slhdsa|ecdsa] \
            [--public-ip IP] [--stats NAME:SECRET@HOST:PORT]
 
@@ -744,12 +879,14 @@ Use --public-ip when other machines must dial this node (open its P2P port).
 EOF
 }
 cmd_join() {
-  local network="" genesis="" boot="" client=xdc role=archive bin="" pubip="" stats="" scheme=mldsa note=""
+  local network="" genesis="" boot="" client=xdc role=archive bin="" pubip="" stats="" scheme=mldsa note="" cargs="" cinit=""
   while [ $# -gt 0 ]; do case $1 in
     --network) network=$2; shift 2 ;; --genesis) genesis=$2; shift 2 ;; --bootnodes) boot=$2; shift 2 ;;
     --client) client=$2; shift 2 ;; --role) role=$2; shift 2 ;; --bin) bin=$2; shift 2 ;;
     --public-ip) pubip=$2; shift 2 ;; --stats) stats=$2; shift 2 ;; --scheme) scheme=$2; shift 2 ;;
+    --args) cargs=$2; shift 2 ;; --init) cinit=$2; shift 2 ;;
     -h|--help) usage_join; return ;; *) die "unknown flag $1 (./xpq help join)" ;; esac; done
+  check_role "$client" "$role"
   if [ -n "$network" ]; then
     local nf=$REPO/networks/$network/network.json
     [ -f "$nf" ] || die "unknown network $network (see networks/)"
@@ -782,7 +919,7 @@ STATS=$stats
 EOF
   say "joining chain $($LIB genesis "$NET/genesis.json" chainid) as $client $role"
   if [ "$role" = masternode ]; then cmd_add --client "$client" --role archive ${bin:+--bin "$bin"}
-  else cmd_add --client "$client" --role "$role" ${bin:+--bin "$bin"}; fi
+  else cmd_add --client "$client" --role "$role" ${bin:+--bin "$bin"} ${cargs:+--args "$cargs"} ${cinit:+--init "$cinit"}; fi
   if [ "$role" = masternode ]; then
     local d; d=$(node_dirs | tail -1); node_env "$d"
     sed -i.bak 's/^ROLE=.*/ROLE=masternode/' "$d/node.env" && rm -f "$d/node.env.bak"

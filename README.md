@@ -47,6 +47,21 @@ syncs chain 20200 from genesis, checking every block and ML-DSA QC itself. Alrea
 The 20200 bootnodes are reachable only over the operator's Tailscale network today. `xpq join` checks
 that first and tells you to ask for access if none answers.
 
+**Your own client.** Any client that follows the rules in `docs/` can join. In `./xpq new` pick
+"Join an existing network", then "My own client", and give its binary and start arguments; or:
+
+```bash
+./xpq join --network 20200 --client custom --bin /path/to/myclient \
+  --args '--datadir {datadir} --networkid {chainid} --port {p2p} --bootnodes {bootnodes} --http --http.port {rpc} --http.api eth,net,web3,admin' \
+  --init 'init --datadir {datadir} {genesis}'
+```
+
+Placeholders: `{datadir} {chainid} {p2p} {rpc} {ws} {authrpc} {genesis} {bootnodes} {nat} {name}`
+(one argument per word; a flag whose `{bootnodes}` is empty is dropped). The client's JSON-RPC must
+answer `eth_blockNumber` on `{rpc}`; `admin_nodeInfo` / `admin_addPeer` are used when present. xpq
+then starts, stops, restarts and reports it like the built-in clients. A custom client joins as a
+full, archive or rpc node (xpq cannot stake or key an unknown client).
+
 ## Commands
 
 ```bash
@@ -78,11 +93,13 @@ cd ~/xdc-pq-devnet
 ### Guided setup (`./xpq new`)
 
 ```
+     What do you want to do?   Create a new network | Join an existing network
+                               (join: network -> client, incl. "My own client" -> role -> join)
 1/5  Consensus signatures      ML-DSA-44 | FN-DSA-512 | SLH-DSA-128s | ECDSA only
 2/5  Chain ID                  your own network id
 3/5  Genesis masternodes       default 4 (tolerates one node down), max 18
 4/5  Client for them           xdc | oldxdc | geth
-5/5  Add more nodes?           client (xdc, oldxdc, geth, erigon) + role + count, as often as you like
+5/5  Add more nodes?           client (xdc, oldxdc, geth, erigon, your own) + role + count, as often as you like
      Block explorer?           then a summary and Launch
 ```
 
@@ -112,6 +129,7 @@ greyed out until such a binary is present.
 | legacy XDC 2.x (PQ) | `oldxdc` | masternode, full, archive, rpc | XDCIndia/OLDXDC (private) + patch |
 | XDC geth (PQ) | `geth` | masternode, full, archive, rpc | XDCIndia/go-ethereum (private) + patch |
 | XDC erigon (PQ) | `erigon` | full, archive, rpc | XDCIndia/erigon-xdc (private) + patch |
+| Your own client | `custom` | full, archive, rpc | any binary: `--bin` + `--args` template (see "Your own client") |
 
 For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ_GETH_BIN`
 (`XPQ_OLDXDC_BIN`, `XPQ_ERIGON_BIN`, `XPQ_XDC_BIN`).
