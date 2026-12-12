@@ -4,6 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash -s -- --up
 #   curl -fsSL .../install.sh | bash -s -- --up --chain-id 7777 --masternodes 4 --explorer
+#   curl -fsSL .../install.sh | bash -s -- --join 20200          # follow an existing network
 #
 # Downloads the repo to ~/xdc-pq-devnet (XPQ_DIR overrides), fetches Go if it is
 # missing or too old, builds the PQ XDC client, and with --up opens the guided
@@ -15,10 +16,12 @@ REPO_URL=${XPQ_REPO:-https://github.com/XDCIndia/XDC-PQ-devnet.git}
 DIR=${XPQ_DIR:-$HOME/xdc-pq-devnet}
 GO_VERSION=${XPQ_GO_VERSION:-1.26.11}
 ORIG_ARGS="$*"
-UP=0; UP_ARGS=()
+UP=0; UP_ARGS=(); JOIN=""; JOIN_ARGS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --up) UP=1; shift ;;
+    --join) JOIN=$2; shift 2 ;;
+    --role|--client|--bootnodes) JOIN_ARGS+=("$1" "$2"); shift 2 ;;
     --explorer) UP_ARGS+=("$1"); shift ;;
     --masternodes|--chain-id|--scheme) UP_ARGS+=("$1" "$2"); shift 2 ;;
     --dir) DIR=$2; shift 2 ;;
@@ -69,6 +72,12 @@ say "Using $(go version)"
 
 if [ -x .xpq/bin/xdc ]; then say "PQ XDC client already built (.xpq/bin/xdc)"
 else say "Building the PQ XDC client (1-3 minutes)"; ./xpq build xdc; fi
+
+if [ -n "$JOIN" ]; then
+  say "Joining network $JOIN as a follower"
+  ./xpq join --network "$JOIN" ${JOIN_ARGS[@]+"${JOIN_ARGS[@]}"}
+  exit 0
+fi
 
 if [ "$UP" = 1 ]; then
   case " ${UP_ARGS[*]-} " in

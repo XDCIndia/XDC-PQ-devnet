@@ -733,33 +733,40 @@ cmd_stake() {
 
 usage_join() { cat <<'EOF'
 ./xpq join (--network ID | --genesis FILE --bootnodes ENODE[,ENODE]) \
-           --client xdc|oldxdc|geth|erigon [--role masternode|full|archive|rpc] [--bin PATH] \
+           [--client xdc|oldxdc|geth|erigon] [--role archive|full|rpc|masternode] [--bin PATH] \
            [--scheme mldsa|fndsa|slhdsa|ecdsa] \
            [--public-ip IP] [--stats NAME:SECRET@HOST:PORT]
 
-Joins a network that runs elsewhere. --network ID reads networks/ID/network.json
-(genesis + bootnodes). A masternode gets an account and PQ key; it seals after
+Joins a network that runs elsewhere (default: an xdc archive follower). --network ID
+reads networks/ID/network.json (genesis + bootnodes), e.g. ./xpq join --network 20200. A masternode gets an account and PQ key; it seals after
 someone funds its stake: './xpq stake <node> --rpc URL --from ADDR'.
 Use --public-ip when other machines must dial this node (open its P2P port).
 EOF
 }
 cmd_join() {
-  local network="" genesis="" boot="" client="" role=archive bin="" pubip="" stats="" scheme=mldsa
+  local network="" genesis="" boot="" client=xdc role=archive bin="" pubip="" stats="" scheme=mldsa note=""
   while [ $# -gt 0 ]; do case $1 in
     --network) network=$2; shift 2 ;; --genesis) genesis=$2; shift 2 ;; --bootnodes) boot=$2; shift 2 ;;
     --client) client=$2; shift 2 ;; --role) role=$2; shift 2 ;; --bin) bin=$2; shift 2 ;;
     --public-ip) pubip=$2; shift 2 ;; --stats) stats=$2; shift 2 ;; --scheme) scheme=$2; shift 2 ;;
     -h|--help) usage_join; return ;; *) die "unknown flag $1 (./xpq help join)" ;; esac; done
-  [ -n "$client" ] || { usage_join; exit 1; }
   if [ -n "$network" ]; then
     local nf=$REPO/networks/$network/network.json
     [ -f "$nf" ] || die "unknown network $network (see networks/)"
-    genesis=$REPO/networks/$network/$(python3 -c "import json;print(json.load(open('$nf'))['genesis'])")
-    [ -n "$boot" ] || boot=$(python3 -c "import json;print(','.join(json.load(open('$nf')).get('bootnodes',[])))")
+    genesis=$REPO/networks/$network/$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['genesis'])" "$nf")
+    [ -n "$boot" ] || boot=$(python3 -c "import json,sys;print(','.join(json.load(open(sys.argv[1])).get('bootnodes',[])))" "$nf")
+    note=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('access',''))" "$nf")
+    scheme=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('scheme','$scheme'))" "$nf")
   fi
   [ -f "$genesis" ] || die "--genesis FILE (or --network ID) is required"
   [ -n "$boot" ] || die "no bootnodes: pass --bootnodes enode://...@host:port (ask the network operator)"
   [ -f "$NET/net.env" ] && die "a network already exists in $NET ('./xpq reset' first, or set XPQ_HOME)"
+  # fail early and clearly when no bootnode can be reached from here
+  local up; up=$($LIB reachable "$boot")
+  if [ "$up" = 0 ]; then
+    die "none of the bootnodes of ${network:-this network} answers from this machine.${note:+ $note}"
+  fi
+  say "$up bootnode(s) reachable"
   guard_disk
   mkdir -p "$NET/nodes"; cp "$genesis" "$NET/genesis.json"
   new_password
@@ -773,7 +780,7 @@ BOOTNODES=$boot
 PUBLIC_IP=$pubip
 STATS=$stats
 EOF
-  say "joining chain $($LIB genesis "$NET/genesis.json" chainid)"
+  say "joining chain $($LIB genesis "$NET/genesis.json" chainid) as $client $role"
   if [ "$role" = masternode ]; then cmd_add --client "$client" --role archive ${bin:+--bin "$bin"}
   else cmd_add --client "$client" --role "$role" ${bin:+--bin "$bin"}; fi
   if [ "$role" = masternode ]; then
@@ -784,6 +791,14 @@ EOF
 $NAME is syncing as a follower. Its masternode account is $addr.
 To make it a masternode, fund the stake from an unlocked, funded account:
   ./xpq stake $NAME --rpc http://<node-with-funds>:<port> --from <funded address>
+EOF
+  else
+    cat <<EOF
+
+$NAME is syncing chain $CHAIN_ID from genesis and checks every block and QC itself.
+  ./xpq status          height, peers and head (eth_syncing turns false at the tip)
+  ./xpq logs $NAME       follow its log
+  ./xpq down / start    stop and resume it (data kept)
 EOF
   fi
 }

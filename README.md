@@ -33,6 +33,20 @@ Leave out `--up` to only install. Explorer: `./xpq explorer start` (http://127.0
 [XDCIndia/dora](https://github.com/XDCIndia/dora) publishes release binaries it builds dora from
 source, which also needs npm and a few GB of disk.
 
+## Join chain 20200 as a follower
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash -s -- --join 20200
+```
+
+This installs `xpq`, builds the PQ XDC client from public source, and starts an archive node that
+syncs chain 20200 from genesis, checking every block and ML-DSA QC itself. Already installed?
+`./xpq join --network 20200` (add `--role full` to prune old state, `--role rpc` to serve RPC/WS on
+0.0.0.0). `./xpq status` shows the height; `eth_syncing` turns false at the tip.
+
+The 20200 bootnodes are reachable only over the operator's Tailscale network today. `xpq join` checks
+that first and tells you to ask for access if none answers.
+
 ## Commands
 
 ```bash
@@ -44,7 +58,7 @@ cd ~/xdc-pq-devnet
 ./xpq add --client geth   --role full               # add a node of any client, any role...
 ./xpq add --client oldxdc --role masternode         # ...a masternode is staked + its PQ key registered for you
 ./xpq add --client erigon --role archive --count 2
-./xpq join --network 20200 --client xdc             # join a network that runs elsewhere
+./xpq join --network 20200                          # follow a network that runs elsewhere (xdc archive node)
 ./xpq join --genesis g.json --bootnodes enode://...@host:port --client geth --role masternode
 ./xpq stake <node> --rpc URL --from ADDR            # fund a joined masternode from an unlocked account
 ./xpq explorer start | stop | status                # dora block explorer for the network

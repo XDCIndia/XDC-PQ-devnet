@@ -202,6 +202,22 @@ def cmd_mkgenesis(template, out, chain_id, owner, signers, scheme="mldsa", times
     print(f"genesis: chain {chain_id}, {len(cands)} masternodes, owner 0x{owner}, scheme {scheme}")
 
 
+def cmd_reachable(enodes, timeout="5"):
+    """Print how many of the comma-separated enode://...@host:port answer a TCP connect."""
+    import socket
+    n = 0
+    for e in filter(None, enodes.split(",")):
+        m = re.match(r"enode://[0-9a-fA-F]+@\[?([^\]]+?)\]?:(\d+)", e.strip())
+        if not m:
+            continue
+        try:
+            socket.create_connection((m.group(1), int(m.group(2))), timeout=float(timeout)).close()
+            n += 1
+        except OSError:
+            pass
+    print(n)
+
+
 def cmd_portsbusy(*ports):
     """Print the ports among `ports` that something already listens on (TCP)."""
     import socket

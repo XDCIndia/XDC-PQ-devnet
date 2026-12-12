@@ -1,7 +1,14 @@
 {
   "name": "PQ mixed-client devnet 20200",
   "chainId": 20200,
+  "scheme": "mldsa",
   "genesis": "../../devnets/20200/genesis.json",
-  "bootnodes": [],
-  "notes": "Runs on a private host. Public bootnodes are not published yet: pass --bootnodes from the operator."
+  "bootnodes": [
+    "enode://40ac1a4449102032c5524bbc1df38d30a38b12b0eb6ae1e8c11ae5325cb802e36c2944a17a17c1aa04d818040aa3ea7b1b849ebf5fc3b608041f7772838d6398@100.74.163.19:38001",
+    "enode://b727225beaf030754a1b29ece635dda3aa30e98b8d99827865c86dbfc12bd4a5b1df70699c0f8494448a532bb0b7e20b9848bcf635ba1544c9b83fa5dc957b5a@100.74.163.19:38002",
+    "enode://b101822ff3ccecdfc97e6c7567a7d7f01ba65a2fce8f03511de2c5ec874f9ebc1b665140cb456fd8d0cebba671ed387f535003bac3050513db9fa266dba3376a@100.74.163.19:38003",
+    "enode://2f4f92692b36d73ec22ebfab226cc301d6a60c0fc53faf454cf190fc648690b12e9f20158b6474520e72ebecd469390da7e2956a674dc4c656d2c913fbcdb5f5@100.74.163.19:38004"
+  ],
+  "access": "Its nodes are reachable only over the operator's Tailscale network today: ask the operator to share access, then run the join again.",
+  "notes": "4 PQ-XDC + 1 PQ-oldxdc + 1 PQ-geth masternodes, ML-DSA-44 QCs from round 1800. Followers: ./xpq join --network 20200"
 }
