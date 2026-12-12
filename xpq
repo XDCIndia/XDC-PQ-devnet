@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# xpq - run, grow and join post-quantum (ML-DSA) XDPoS 2.0 devnets.
+# xpq - run, grow and join post-quantum XDPoS 2.0 devnets.
 #
+#   ./xpq new                                         guided setup: pick signatures, chain id, nodes (arrow keys + Enter)
 #   ./xpq build xdc                                   build a client (xdc|oldxdc|geth|erigon)
-#   ./xpq up [--masternodes 5] [--explorer]           start a fresh local PQ network
-#   ./xpq add --client geth --role follower           add a node to it (any client, any role)
+#   ./xpq up --chain-id 7777 [--masternodes 4]        start a fresh network with your own chain id
+#   ./xpq add --client geth --role archive            add a node (any client; masternode|full|archive|rpc)
 #   ./xpq add --client oldxdc --role masternode       ...stakes it + registers its PQ key
 #   ./xpq join --network 20200 --client xdc           join a network running elsewhere
 #   ./xpq status | logs <node> | stop [node] | start [node] | down | reset
@@ -23,6 +24,9 @@ BIN_DIR=$XPQ_HOME/bin
 PORT_BASE=${XPQ_PORT_BASE:-41000}   # node k: p2p PORT_BASE+k, rpc +100, authrpc +300, misc +400/+500, erigon extra p2p +600+5k..
 MIN_FREE_MB=${XPQ_MIN_FREE_MB:-3072}
 CLIENTS="xdc oldxdc geth erigon"
+ROLES="masternode full archive rpc"
+SCHEMES="mldsa fndsa slhdsa ecdsa"
+TEMPLATE=$REPO/networks/template/genesis.json   # fork ladder (V2 at 2700, PQ fork 3150); signers + chain id are generated
 
 die() { echo "xpq: $*" >&2; exit 1; }
 say() { echo "xpq: $*"; }
@@ -31,7 +35,7 @@ say() { echo "xpq: $*"; }
 # network workspace: $XPQ_HOME/net (one network at a time; reset to switch)
 NET=$XPQ_HOME/net
 PW=$NET/password.txt
-net_env() { [ -f "$NET/net.env" ] || die "no network yet: run './xpq up' or './xpq join' first"; . "$NET/net.env"; }
+net_env() { [ -f "$NET/net.env" ] || die "no network yet: run './xpq new', './xpq up' or './xpq join' first"; . "$NET/net.env"; SCHEME=${SCHEME:-mldsa}; export XPQ_SCHEME=$SCHEME; }
 node_dirs() { ls -d "$NET"/nodes/* 2>/dev/null | sort -V || true; }
 node_env() { . "$1/node.env"; }          # sets NAME CLIENT ROLE BIN IDX P2P RPC ADDR
 rpc_url() { echo "http://127.0.0.1:$1"; }
@@ -47,15 +51,42 @@ running() { [ -f "$1/pid" ] && kill -0 "$(cat "$1/pid")" 2>/dev/null; }
 # --------------------------------------------------------------------------
 # clients: where to build them from and how to run them
 
-client_bin() { # resolve the binary for a client: --bin, $XPQ_<CLIENT>_BIN, or ./xpq build output
-  local c=$1 override=${2:-} var
-  var="XPQ_$(echo "$c" | tr a-z A-Z)_BIN"
+client_bin() { # resolve the binary for a client: --bin, $XPQ_<CLIENT>[_<SCHEME>]_BIN, or ./xpq build output
+  # ML-DSA and ECDSA networks use the default build; FN-DSA / SLH-DSA need a
+  # build with -tags fndsa|slhdsa, kept as <client>-<scheme>.
+  local c=$1 override=${2:-} scheme=${3:-${SCHEME:-mldsa}} name var
+  name=$c; case $scheme in fndsa|slhdsa) name=$c-$scheme ;; esac
+  var="XPQ_$(echo "$name" | tr a-z- A-Z_)_BIN"
   if [ -n "$override" ]; then echo "$override"
   elif [ -n "${!var:-}" ]; then echo "${!var}"
-  else echo "$BIN_DIR/$c"; fi
+  else echo "$BIN_DIR/$name"; fi
+}
+scheme_clients() { # scheme -> clients that implement it
+  case $1 in mldsa|ecdsa) echo "$CLIENTS" ;; fndsa|slhdsa) echo xdc ;; *) die "unknown scheme '$1' (one of: $SCHEMES)" ;; esac
+}
+scheme_label() {
+  case $1 in
+    mldsa)  echo "ML-DSA-44  (FIPS 204, 2.4 KB signatures)" ;;
+    fndsa)  echo "FN-DSA-512 (Falcon, draft FIPS 206, 666 B signatures)" ;;
+    slhdsa) echo "SLH-DSA-128s (SPHINCS+, FIPS 205, 7.9 KB, slow signing)" ;;
+    ecdsa)  echo "ECDSA only (classic XDPoS 2.0, no PQ fork)" ;;
+  esac
+}
+role_label() {
+  case $1 in
+    masternode) echo "Masternode  - staked, seals blocks and votes" ;;
+    full)       echo "Full node   - verifies everything, prunes old state" ;;
+    archive)    echo "Archive node - keeps all historical state" ;;
+    rpc)        echo "RPC node    - archive + JSON-RPC/WS open on 0.0.0.0" ;;
+  esac
+}
+check_role() { # client role
+  case $2 in masternode|full|archive|rpc) ;; follower) ;; *) die "--role must be one of: $ROLES" ;; esac
+  [ "$1" = erigon ] && [ "$2" = masternode ] && die "erigon cannot be a masternode (full, archive or rpc)"
+  return 0
 }
 need_bin() {
-  [ -x "$1" ] || die "no $2 binary at $1 - run './xpq build $2' or pass --bin /path/to/binary (or set XPQ_$(echo "$2" | tr a-z A-Z)_BIN)"
+  [ -x "$1" ] || die "no $2 binary at $1 - run './xpq build $2' or pass --bin /path/to/binary (or set XPQ_$(basename "$1" | tr a-z- A-Z_)_BIN)"
 }
 
 build_spec() { # client -> "repo patch cmd"
@@ -126,44 +157,55 @@ keystore_addr() { # dir -> address of the (single) account in its keystore
 account_import() { # client bin dir hexkeyfile
   "$2" account import --datadir "$3" --password "$PW" "$4" >/dev/null 2>&1 || die "key import failed in $3"
 }
-pqkey_new() { # bin dir addr
+pqkey_new() { # bin dir addr   (no PQ key on an ECDSA-only network)
+  [ "${SCHEME:-mldsa}" = ecdsa ] && return 0
   [ -f "$2/pqkey.json" ] || "$1" pqkey new --address "$3" --out "$2/pqkey.json" --password "$PW" --lightkdf >/dev/null
 }
 pqkey_calldata() { # bin dir
+  [ "${SCHEME:-mldsa}" = ecdsa ] && { echo -; return 0; }
   "$1" pqkey register-calldata --password "$PW" "$2/pqkey.json" | awk '/^data:/{print $2}'
 }
 
 # full command line of a node
 client_args() { # dir -> fills ARGS
   local d=$1; EXTRA_ARGS=""; node_env "$d"
-  local nat="extip:${PUBLIC_IP:-127.0.0.1}" seal=0
-  [ "$ROLE" = masternode ] && [ -f "$d/pqkey.json" ] && [ -f "$d/staked" ] && seal=1
+  local nat="extip:${PUBLIC_IP:-127.0.0.1}" seal=0 gc=archive host=127.0.0.1 pqargs=()
+  if [ "$ROLE" = masternode ] && [ -f "$d/staked" ]; then
+    if [ "${SCHEME:-mldsa}" = ecdsa ]; then seal=1
+    elif [ -f "$d/pqkey.json" ]; then seal=1; pqargs=(--pq.keyfile "$d/pqkey.json" --pq.password "$PW"); fi
+  fi
+  # full prunes old state; masternode/archive/rpc (and the old "follower") keep it all
+  [ "$ROLE" = full ] && gc=full
+  [ "$ROLE" = rpc ] && host=0.0.0.0
   case $CLIENT in
     xdc|oldxdc)
       ARGS=(--datadir "$d" --networkid "$CHAIN_ID" --port "$P2P" --nat "$nat" --nodiscover --maxpeers 25
-        --http --http-addr 127.0.0.1 --http-port "$RPC" --http-api eth,net,web3,admin,XDPoS,debug,txpool
-        --syncmode full --gcmode archive --verbosity 3)
-      [ "$seal" = 1 ] && ARGS+=(--unlock "$ADDR" --password "$PW" --mine --miner-etherbase "$ADDR"
-        --pq.keyfile "$d/pqkey.json" --pq.password "$PW")
+        --http --http-addr "$host" --http-port "$RPC" --http-api eth,net,web3,admin,XDPoS,debug,txpool
+        --syncmode full --gcmode "$gc" --verbosity 3)
+      [ "$ROLE" = rpc ] && ARGS+=(--http-vhosts '*' --http-corsdomain '*'
+        --ws --ws-addr 0.0.0.0 --ws-port $((PORT_BASE + 700 + IDX)) --ws-api eth,net,web3,XDPoS --ws-origins '*')
+      [ "$seal" = 1 ] && ARGS+=(--unlock "$ADDR" --password "$PW" --mine --miner-etherbase "$ADDR" ${pqargs[@]+"${pqargs[@]}"})
       # oldxdc targets 50M gas by default; the chain runs at 42M -> every turn rejected
       [ "$CLIENT" = oldxdc ] && ARGS+=(--miner-gaslimit 42000000)
       ;;
     geth)
-      ARGS=(--datadir "$d" --networkid "$CHAIN_ID" --syncmode full --state.scheme=hash --gcmode archive
+      ARGS=(--datadir "$d" --networkid "$CHAIN_ID" --syncmode full --state.scheme=hash --gcmode "$gc"
         --port "$P2P" --nat "$nat" --nodiscover --maxpeers 25 --identity "xpq-$NAME"
-        --http --http.addr 127.0.0.1 --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS
+        --http --http.addr "$host" --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS
         --authrpc.port $((PORT_BASE + 300 + IDX)) --verbosity 3)
-      [ "$seal" = 1 ] && ARGS+=(--mine --miner.etherbase "$ADDR" --unlock "$ADDR" --password "$PW"
-        --pq.keyfile "$d/pqkey.json" --pq.password "$PW")
+      [ "$ROLE" = rpc ] && ARGS+=(--http.vhosts '*' --http.corsdomain '*'
+        --ws --ws.addr 0.0.0.0 --ws.port $((PORT_BASE + 700 + IDX)) --ws.api eth,net,web3,XDPoS --ws.origins '*')
+      [ "$seal" = 1 ] && ARGS+=(--mine --miner.etherbase "$ADDR" --unlock "$ADDR" --password "$PW" ${pqargs[@]+"${pqargs[@]}"})
       ;;
     erigon)
       ARGS=(--datadir "$d" --chain "$NET/genesis.json" --networkid "$CHAIN_ID"
         --port "$P2P" --p2p.allowed-ports "$P2P,$(seq -s, $((PORT_BASE + 600 + IDX * 5)) $((PORT_BASE + 603 + IDX * 5)))" --nat "$nat" --nodiscover --maxpeers 25 --identity "xpq-$NAME"
-        --http --http.addr 127.0.0.1 --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS,erigon
+        --http --http.addr "$host" --http.port "$RPC" --http.api eth,net,web3,admin,debug,XDPoS,erigon
         --authrpc.port $((PORT_BASE + 300 + IDX)) --torrent.port $((PORT_BASE + 400 + IDX))
         --private.api.addr "127.0.0.1:$((PORT_BASE + 500 + IDX))" --mcp.disable
-        --no-downloader --snap.stop --prune.mode archive --batchSize 128M --miner.gaslimit 42000000
+        --no-downloader --snap.stop --prune.mode "$gc" --batchSize 128M --miner.gaslimit 42000000
         --verbosity 3)
+      [ "$ROLE" = rpc ] && ARGS+=(--http.vhosts '*' --http.corsdomain '*' --ws)
       local sp; sp=$(peer_enodes "$NAME" | paste -sd, -)
       [ -n "$sp" ] && ARGS+=(--staticpeers "$sp")
       ;;
@@ -247,55 +289,77 @@ set_addr() { sed -i.bak "s/^ADDR=.*/ADDR=$2/" "$1/node.env" && rm -f "$1/node.en
 # commands
 
 usage_up() { cat <<'EOF'
-./xpq up [--masternodes N] [--client xdc] [--bin PATH] [--explorer] [--pq-tx-block N] [--stats NAME:SECRET@HOST:PORT]
+./xpq up --chain-id ID [--masternodes N] [--scheme mldsa|fndsa|slhdsa|ecdsa] [--client xdc|oldxdc|geth]
+         [--bin PATH] [--explorer] [--pq-tx-block N] [--stats NAME:SECRET@HOST:PORT]
+
+Starts a fresh network with your own chain id and N genesis masternodes
+(default 4, max 18). Every node gets a NEW random key (in .xpq/net/keys, never
+committed); n1 is the genesis owner and funds later stakes.
+
+--scheme picks the consensus signatures (votes, QCs, timeouts):
+  mldsa  ML-DSA-44 (default; all clients)   fndsa  FN-DSA-512 (xdc built with -tags fndsa)
+  slhdsa SLH-DSA-128s (xdc -tags slhdsa)    ecdsa  classic XDPoS 2.0, no PQ fork
+With a PQ scheme the keys are registered automatically once the registry is
+live (~block 1810) and QCs switch to PQ in the first epoch after block 3150.
+V2 consensus starts at block 2700. Block time 1 s.
 
 --pq-tx-block N turns on post-quantum accounts from block N: PQ transactions
-(type 0x50, ML-DSA-44) and the PQ verify precompiles. Needs a client built with
-them (xdc today); other clients split at the first PQ transaction.
-
-Starts a fresh local network from networks/local (chain 20250, 5 genesis
-masternodes with devnet-only keys). N may be 3..5. PQ keys are registered
-automatically once the registry is live (~block 1810); QCs switch to ML-DSA
-in the first epoch after the PQ fork (block 3150). Block time 1 s.
+(type 0x50, ML-DSA-44) and the PQ verify precompiles (xdc client only).
 EOF
 }
+valid_chain_id() { # id -> ok or die
+  [[ "$1" =~ ^[0-9]+$ ]] || die "chain id must be a number"
+  [ "$1" -ge 1 ] && [ "$1" -le 4294967295 ] || die "chain id must be 1..4294967295"
+  case $1 in 1|50|51|551) die "chain id $1 belongs to a public network: pick your own" ;; esac
+  return 0
+}
 cmd_up() {
-  local n=5 client=xdc bin="" explorer=0 stats="" pqtx=""
+  local n=4 client=xdc bin="" explorer=0 stats="" pqtx="" chain="" scheme=mldsa
   while [ $# -gt 0 ]; do case $1 in
+    --chain-id) chain=$2; shift 2 ;; --scheme) scheme=$2; shift 2 ;;
     --masternodes) n=$2; shift 2 ;; --client) client=$2; shift 2 ;; --bin) bin=$2; shift 2 ;;
     --explorer) explorer=1; shift ;; --stats) stats=$2; shift 2 ;; --pq-tx-block) pqtx=$2; shift 2 ;;
     -h|--help) usage_up; return ;; *) die "unknown flag $1 (./xpq help up)" ;; esac; done
+  [ -n "$chain" ] || die "--chain-id is required (your own network id; './xpq new' asks for it)"
+  valid_chain_id "$chain"
   [ -f "$NET/net.env" ] && die "a network already exists in $NET ('./xpq start' resumes it, './xpq reset' deletes it)"
   case $client in xdc|oldxdc|geth) ;; *) die "genesis masternodes must be xdc, oldxdc or geth" ;; esac
-  [ "$n" -ge 3 ] && [ "$n" -le 5 ] || die "--masternodes must be 3..5 (the genesis has 5 signer keys; add more with './xpq add')"
+  case " $(scheme_clients "$scheme") " in *" $client "*) ;; *) die "$client does not implement $scheme (use: $(scheme_clients "$scheme"))" ;; esac
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le 18 ] || die "--masternodes must be 1..18"
+  [ "$n" -lt 4 ] && say "note: with $n masternodes one stopped node halts the chain (4+ tolerates one fault)"
+  [ -n "$pqtx" ] && [ "$scheme" = ecdsa ] && die "--pq-tx-block needs a PQ scheme"
+  SCHEME=$scheme; export XPQ_SCHEME=$scheme
   guard_disk
   bin=$(client_bin "$client" "$bin"); need_bin "$bin" "$client"
 
-  local src=$REPO/networks/local
-  mkdir -p "$NET/nodes"
-  cp "$src/genesis.json" "$NET/genesis.json"
+  mkdir -p "$NET/nodes" "$NET/keys"; chmod 700 "$NET/keys"
+  # fresh keys -> genesis with exactly these signers, n1 = owner/foundation
+  local i addrs="" owner
+  for i in $(seq 1 "$n"); do addrs="$addrs,$($LIB keygen "$NET/keys/n$i.key")"; done
+  addrs=${addrs#,}; owner=${addrs%%,*}
+  $LIB mkgenesis "$TEMPLATE" "$NET/genesis.json" "$chain" "$owner" "$addrs" "$scheme" | sed 's/^/xpq: /'
   if [ -n "$pqtx" ]; then
     # PQ accounts: PQ transactions (type 0x50) + PQ verify precompiles from block $pqtx
     python3 -c "import json,sys; p,n=sys.argv[1],int(sys.argv[2]); g=json.load(open(p)); g['config']['XDPoS']['pqTxBlock']=n; json.dump(g,open(p,'w'),indent=1)" "$NET/genesis.json" "$pqtx"
     say "PQ accounts (transactions 0x50, precompiles 0x0113/0x0115/0x0120) active from block $pqtx"
   fi
-  echo "xpq-devnet" > "$PW"; chmod 600 "$PW"
-  local chain; chain=$($LIB genesis "$NET/genesis.json" chainid)
+  new_password
   cat > "$NET/net.env" <<EOF
 CHAIN_ID=$chain
-NETWORK=local
+SCHEME=$scheme
+NETWORK=custom
 FUNDER_NODE=n1
 BOOTNODES=
 PUBLIC_IP=
 STATS=$stats
 EOF
   net_env
-  say "chain $chain: creating $n masternodes ($client)"
-  local signers i d addr
+  say "chain $chain ($(scheme_label "$scheme")): creating $n masternodes ($client)"
+  local signers d addr
   signers=$($LIB genesis "$NET/genesis.json" signers | tr 'A-F' 'a-f')
   for i in $(seq 1 "$n"); do
     d=$(new_node_dir "$client" masternode "$bin")
-    account_import "$client" "$bin" "$d" "$src/keys/n$i.key"
+    account_import "$client" "$bin" "$d" "$NET/keys/n$i.key"
     addr=$(keystore_addr "$d")
     case ",$signers," in *",$addr,"*) ;; *) die "key n$i.key ($addr) is not a genesis signer" ;; esac
     client_init "$client" "$bin" "$d" "$NET/genesis.json"
@@ -310,18 +374,30 @@ EOF
     for _ in $(seq 1 180); do grep -q -a "Enabled staking node" "$d/node.log" && break; sleep 1; done
   done
   for d in $(node_dirs); do peer_node "$d"; done
-  # register the genesis masternodes' PQ keys as soon as the registry is usable
-  nohup "$0" _autoregister > "$NET/autoregister.log" 2>&1 < /dev/null &
-  say "PQ keys will be registered automatically (log: $NET/autoregister.log)"
+  if [ "$scheme" != ecdsa ]; then
+    # register the genesis masternodes' PQ keys as soon as the registry is usable
+    bg "$NET/autoregister.log" "$0" _autoregister
+    say "PQ keys will be registered automatically (log: $NET/autoregister.log)"
+  fi
   [ "$explorer" = 1 ] && cmd_explorer start
   sleep 5; cmd_status
   cat <<EOF
 
 Next:
-  ./xpq status                                   watch it (ML-DSA QCs from the first epoch after block 3150)
-  ./xpq add --client geth --role follower        add any client as follower or masternode
+  ./xpq status                                   watch it
+  ./xpq new                                      add nodes with the menu, or:
+  ./xpq add --client geth --role archive         any client as masternode | full | archive | rpc
   ./xpq explorer start                           browse it at http://127.0.0.1:8090
 EOF
+}
+new_password() { # random node-account password in $PW (mode 600)
+  local pw; pw=$(od -An -N18 -tx1 /dev/urandom | tr -d ' \n')
+  ( umask 077; printf '%s\n' "$pw" > "$PW" )
+}
+bg() { # log cmd... : detached background job that survives the terminal closing
+  local log=$1; shift
+  if command -v setsid >/dev/null; then setsid nohup "$@" > "$log" 2>&1 < /dev/null &
+  else nohup "$@" > "$log" 2>&1 < /dev/null & fi
 }
 
 cmd__autoregister() {
@@ -354,25 +430,33 @@ cmd__autoregister() {
 }
 
 usage_add() { cat <<'EOF'
-./xpq add --client xdc|oldxdc|geth|erigon --role follower|masternode [--count K] [--bin PATH]
+./xpq add --client xdc|oldxdc|geth|erigon --role masternode|full|archive|rpc [--count K] [--bin PATH] [--wait]
 
 Adds K nodes to the network in .xpq and peers them with every running node.
-A masternode gets a new account and PQ key; the funder node (n1, the genesis
-owner) proposes it with the minimum stake and registers its PQ key, then the
-node restarts sealing. It enters the masternode set at the next epoch switch
-whose gap snapshot includes the stake. erigon runs as follower only.
+  masternode  new account (+ PQ key); n1 (the genesis owner) stakes it and
+              registers its PQ key, then it restarts sealing. It enters the
+              masternode set at the next epoch switch whose gap snapshot
+              includes the stake. Not erigon.
+  full        verifies every block, prunes old state
+  archive     keeps all state (what "follower" meant before)
+  rpc         archive, JSON-RPC and WebSocket open on 0.0.0.0 (devnets only)
+Staking runs in the background (log: .xpq/net/nodes/<node>/stake.log); on a
+PQ network it waits for the key registry (~block 1810). --wait stakes in the
+foreground instead.
 EOF
 }
 cmd_add() {
-  local client="" role=follower count=1 bin=""
+  local client="" role=archive count=1 bin="" wait=0
   while [ $# -gt 0 ]; do case $1 in
     --client) client=$2; shift 2 ;; --role) role=$2; shift 2 ;; --count) count=$2; shift 2 ;;
-    --bin) bin=$2; shift 2 ;; -h|--help) usage_add; return ;; *) die "unknown flag $1 (./xpq help add)" ;; esac; done
+    --bin) bin=$2; shift 2 ;; --wait) wait=1; shift ;; -h|--help) usage_add; return ;; *) die "unknown flag $1 (./xpq help add)" ;; esac; done
   [ -n "$client" ] || { usage_add; exit 1; }
   build_spec "$client" >/dev/null
-  case $role in follower|masternode) ;; *) die "--role must be follower or masternode" ;; esac
-  [ "$client" = erigon ] && [ "$role" = masternode ] && die "erigon can only be a follower"
+  [ "$role" = follower ] && role=archive
+  check_role "$client" "$role"
+  [[ "$count" =~ ^[0-9]+$ ]] && [ "$count" -ge 1 ] || die "--count must be a positive number"
   net_env; guard_disk
+  case " $(scheme_clients "$SCHEME") " in *" $client "*) ;; *) die "$client does not implement $(scheme_label "$SCHEME") (use: $(scheme_clients "$SCHEME"))" ;; esac
   bin=$(client_bin "$client" "$bin"); need_bin "$bin" "$client"
   local k d addr
   for k in $(seq 1 "$count"); do
@@ -384,7 +468,10 @@ cmd_add() {
     fi
     start_node "$d"
     say "$NAME ($client $role) up: rpc $(rpc_url "$RPC"), p2p $P2P"
-    [ "$role" = masternode ] && stake_node "$d"
+    if [ "$role" = masternode ]; then
+      if [ "$wait" = 1 ]; then stake_node "$d"
+      else bg "$d/stake.log" "$0" stake "$NAME"; say "$NAME: staking in the background (log: $d/stake.log)"; fi
+    fi
   done
   return 0
 }
@@ -397,12 +484,178 @@ stake_node() { # dir [funder-rpc] [from]
     frpc=$(rpc_url "$(. "$NET/nodes/$FUNDER_NODE/node.env"; echo "$RPC")")
   fi
   say "$NAME: staking $ADDR"
-  $LIB wait-registry "$frpc"
+  if [ "$SCHEME" = ecdsa ]; then $LIB wait-rpc "$frpc" 120; else $LIB wait-registry "$frpc"; fi
   data=$(pqkey_calldata "$BIN" "$d")
   $LIB stake "$frpc" "$ADDR" "$data" "$from"
-  touch "$d/staked" "$d/pqregistered"
+  touch "$d/staked"; [ "$SCHEME" = ecdsa ] || touch "$d/pqregistered"
   stop_node "$d"; start_node "$d"
   say "$NAME is staked and sealing; it joins the masternode set at a coming epoch switch"
+}
+
+# --------------------------------------------------------------------------
+# ./xpq new: guided setup with arrow-key menus
+
+MENU_IDX=0
+menu() { # title default-index option... ; an option starting with "!" is shown but cannot be picked
+  local title=$1 sel=$2; shift 2
+  local opts=("$@") n=$# k k2 i o ok=0
+  for o in "${opts[@]}"; do [ "${o:0:1}" != "!" ] && ok=1; done
+  [ "$ok" = 1 ] || die "$title: nothing to choose from (${opts[0]#!})"
+  while [ "${opts[$sel]:0:1}" = "!" ]; do sel=$(( (sel + 1) % n )); done
+  printf '\n\033[1m%s\033[0m   (up/down, Enter)\n' "$title" >&2
+  if ! has_tty; then       # no terminal: numbered prompt
+    for i in "${!opts[@]}"; do printf '  %d) %s\n' $((i + 1)) "${opts[$i]#!}" >&2; done
+    while true; do
+      read -r -p "choice [$((sel + 1))]: " k || die "no input"
+      k=${k:-$((sel + 1))}
+      [[ "$k" =~ ^[0-9]+$ ]] && [ "$k" -ge 1 ] && [ "$k" -le "$n" ] && [ "${opts[$((k - 1))]:0:1}" != "!" ] && { MENU_IDX=$((k - 1)); return; }
+      echo "pick one of the available numbers" >&2
+    done
+  fi
+  printf '\033[?25l' >&2
+  while true; do
+    for i in "${!opts[@]}"; do
+      o=${opts[$i]}
+      if [ "${o:0:1}" = "!" ]; then printf '\033[2K    \033[2m%s\033[0m\n' "${o#!}" >&2
+      elif [ "$i" = "$sel" ]; then printf '\033[2K  \033[7m> %s \033[0m\n' "$o" >&2
+      else printf '\033[2K    %s\n' "$o" >&2; fi
+    done
+    IFS= read -rsn1 k < /dev/tty || k=""
+    case $k in
+      $'\033') IFS= read -rsn2 -t 1 k2 < /dev/tty || k2=""
+               case $k2 in '[A'|'OA') k=up ;; '[B'|'OB') k=down ;; *) k="" ;; esac ;;
+      k|K) k=up ;; j|J) k=down ;;
+      "") [ "${opts[$sel]:0:1}" != "!" ] && break; k="" ;;
+      q|Q) printf '\033[?25h' >&2; echo >&2; die "cancelled" ;;
+    esac
+    if [ "$k" = up ] || [ "$k" = down ]; then
+      for _ in $(seq 1 "$n"); do
+        if [ "$k" = up ]; then sel=$(( (sel - 1 + n) % n )); else sel=$(( (sel + 1) % n )); fi
+        [ "${opts[$sel]:0:1}" != "!" ] && break
+      done
+    elif [[ "$k" =~ ^[1-9]$ ]] && [ "$k" -le "$n" ] && [ "${opts[$((k - 1))]:0:1}" != "!" ]; then
+      sel=$((k - 1))
+    fi
+    printf '\033[%dA' "$n" >&2
+  done
+  printf '\033[?25h' >&2
+  MENU_IDX=$sel
+}
+has_tty() { [ -t 2 ] && { : < /dev/tty; } 2>/dev/null; }
+ask() { # prompt default validator-regex -> ASK_VAL
+  local p=$1 def=$2 re=$3 v
+  while true; do
+    if has_tty; then read -r -p "$(printf '\n\033[1m%s\033[0m [%s]: ' "$p" "$def")" v < /dev/tty || die "no input"
+    else read -r -p "$p [$def]: " v || die "no input"; fi
+    v=${v:-$def}
+    [[ "$v" =~ $re ]] && { ASK_VAL=$v; return; }
+    echo "  not valid: $v" >&2
+  done
+}
+have_bin() { [ -x "$(client_bin "$1" "" "$2")" ]; }
+
+cmd_new() {
+  local existing=0 scheme chain n gclient explorer=0 i c r cnt
+  local add_client=() add_role=() add_count=()
+  has_tty && trap 'printf "\033[?25h" >&2' EXIT
+  echo "xpq new - set up a post-quantum XDPoS network. Arrow keys + Enter; q quits."
+  if [ -f "$NET/net.env" ]; then
+    net_env
+    menu "A network already exists here (chain $CHAIN_ID, $(scheme_label "$SCHEME" | cut -d' ' -f1), $(node_dirs | wc -l | tr -d ' ') nodes)" 0 \
+      "Add nodes to it" "Delete it and create a new network" "Cancel"
+    case $MENU_IDX in
+      0) existing=1; scheme=$SCHEME; chain=$CHAIN_ID ;;
+      1) cmd_reset --yes ;;
+      2) exit 0 ;;
+    esac
+  fi
+
+  if [ "$existing" = 0 ]; then
+    # 1. consensus signatures
+    local schemes=() labels=() s
+    for s in $SCHEMES; do
+      schemes+=("$s")
+      if have_bin xdc "$s" || [ "$s" = mldsa ] || [ "$s" = ecdsa ]; then labels+=("$(scheme_label "$s")")
+      else labels+=("!$(scheme_label "$s")  - needs $(client_bin xdc "" "$s")"); fi
+    done
+    menu "1/5  Consensus signatures (votes, QCs, timeouts)" 0 "${labels[@]}"
+    scheme=${schemes[$MENU_IDX]}
+    SCHEME=$scheme
+
+    # 2. chain id
+    while true; do
+      ask "2/5  Chain ID (your own network id)" "$(( (RANDOM % 9000) + 71000 ))" '^[0-9]+$'
+      chain=$ASK_VAL
+      ( valid_chain_id "$chain" ) && break
+    done
+
+    # 3. genesis masternodes
+    ask "3/5  Genesis masternodes (4 tolerates one node down)" 4 '^([1-9]|1[0-8])$'
+    n=$ASK_VAL
+
+    # 4. client of the genesis masternodes
+    local gl=() gc=()
+    for c in xdc oldxdc geth; do
+      case " $(scheme_clients "$scheme") " in *" $c "*) ;; *) continue ;; esac
+      gc+=("$c")
+      if have_bin "$c" "$scheme"; then gl+=("$c"); else gl+=("!$c  - not built: ./xpq build $c"); fi
+    done
+    menu "4/5  Client for the $n genesis masternodes" 0 "${gl[@]}"
+    gclient=${gc[$MENU_IDX]}
+  fi
+
+  # 5. more nodes, any client, any role
+  local clients=() cl=() roles rl=()
+  for c in $(scheme_clients "$scheme"); do
+    clients+=("$c")
+    if have_bin "$c" "$scheme"; then cl+=("$c"); else cl+=("!$c  - not built: ./xpq build $c"); fi
+  done
+  while true; do
+    echo >&2
+    [ "$existing" = 0 ] && printf '  genesis: %s x %s masternode\n' "$n" "$gclient" >&2
+    for i in "${!add_client[@]}"; do printf '  + %s x %s %s\n' "${add_count[$i]}" "${add_client[$i]}" "${add_role[$i]}" >&2; done
+    menu "5/5  Add more nodes?" 0 \
+      "Add a node (pick client and role)" "Done - launch"
+    [ "$MENU_IDX" = 1 ] && break
+    menu "Client" 0 "${cl[@]}"; c=${clients[$MENU_IDX]}
+    roles=(); rl=()
+    for r in $ROLES; do
+      [ "$c" = erigon ] && [ "$r" = masternode ] && continue
+      roles+=("$r"); rl+=("$(role_label "$r")")
+    done
+    menu "Role for $c" 0 "${rl[@]}"; r=${roles[$MENU_IDX]}
+    ask "How many $c $r nodes" 1 '^([1-9]|1[0-9]|20)$'; cnt=$ASK_VAL
+    add_client+=("$c"); add_role+=("$r"); add_count+=("$cnt")
+  done
+
+  if [ "$existing" = 0 ]; then
+    menu "Block explorer (dora) for this network?" 1 "Yes, start it" "No"
+    [ "$MENU_IDX" = 0 ] && explorer=1
+  fi
+
+  # summary + the equivalent commands (saved so the same network can be scripted)
+  local plan=() line xflag=()
+  [ "$explorer" = 1 ] && xflag=(--explorer)
+  if [ "$existing" = 0 ]; then
+    plan+=("./xpq up --chain-id $chain --scheme $scheme --masternodes $n --client $gclient${xflag[*]+ ${xflag[*]}}")
+  fi
+  for i in "${!add_client[@]}"; do plan+=("./xpq add --client ${add_client[$i]} --role ${add_role[$i]} --count ${add_count[$i]}"); done
+  [ ${#plan[@]} -gt 0 ] || { say "nothing to do"; return 0; }
+  printf '\n\033[1mPlan\033[0m  chain %s, %s\n' "$chain" "$(scheme_label "$scheme")" >&2
+  for line in "${plan[@]}"; do echo "  $line" >&2; done
+  menu "Launch?" 0 "Launch" "Cancel"
+  [ "$MENU_IDX" = 0 ] || die "cancelled"
+  mkdir -p "$XPQ_HOME"; printf '%s\n' "${plan[@]}" > "$XPQ_HOME/last-plan.sh"
+  say "plan saved to $XPQ_HOME/last-plan.sh (re-run it non-interactively on another machine)"
+
+  if [ "$existing" = 0 ]; then
+    cmd_up --chain-id "$chain" --scheme "$scheme" --masternodes "$n" --client "$gclient" ${xflag[@]+"${xflag[@]}"}
+  fi
+  for i in "${!add_client[@]}"; do
+    cmd_add --client "${add_client[$i]}" --role "${add_role[$i]}" --count "${add_count[$i]}"
+  done
+  [ ${#add_client[@]} -gt 0 ] && cmd_status
+  return 0
 }
 
 usage_stake() { cat <<'EOF'
@@ -424,7 +677,8 @@ cmd_stake() {
 
 usage_join() { cat <<'EOF'
 ./xpq join (--network ID | --genesis FILE --bootnodes ENODE[,ENODE]) \
-           --client xdc|oldxdc|geth|erigon [--role follower|masternode] [--bin PATH] \
+           --client xdc|oldxdc|geth|erigon [--role masternode|full|archive|rpc] [--bin PATH] \
+           [--scheme mldsa|fndsa|slhdsa|ecdsa] \
            [--public-ip IP] [--stats NAME:SECRET@HOST:PORT]
 
 Joins a network that runs elsewhere. --network ID reads networks/ID/network.json
@@ -434,11 +688,11 @@ Use --public-ip when other machines must dial this node (open its P2P port).
 EOF
 }
 cmd_join() {
-  local network="" genesis="" boot="" client="" role=follower bin="" pubip="" stats=""
+  local network="" genesis="" boot="" client="" role=archive bin="" pubip="" stats="" scheme=mldsa
   while [ $# -gt 0 ]; do case $1 in
     --network) network=$2; shift 2 ;; --genesis) genesis=$2; shift 2 ;; --bootnodes) boot=$2; shift 2 ;;
     --client) client=$2; shift 2 ;; --role) role=$2; shift 2 ;; --bin) bin=$2; shift 2 ;;
-    --public-ip) pubip=$2; shift 2 ;; --stats) stats=$2; shift 2 ;;
+    --public-ip) pubip=$2; shift 2 ;; --stats) stats=$2; shift 2 ;; --scheme) scheme=$2; shift 2 ;;
     -h|--help) usage_join; return ;; *) die "unknown flag $1 (./xpq help join)" ;; esac; done
   [ -n "$client" ] || { usage_join; exit 1; }
   if [ -n "$network" ]; then
@@ -452,9 +706,11 @@ cmd_join() {
   [ -f "$NET/net.env" ] && die "a network already exists in $NET ('./xpq reset' first, or set XPQ_HOME)"
   guard_disk
   mkdir -p "$NET/nodes"; cp "$genesis" "$NET/genesis.json"
-  echo "xpq-devnet" > "$PW"; chmod 600 "$PW"
+  new_password
+  scheme_clients "$scheme" >/dev/null
   cat > "$NET/net.env" <<EOF
 CHAIN_ID=$($LIB genesis "$NET/genesis.json" chainid)
+SCHEME=$scheme
 NETWORK=${network:-custom}
 FUNDER_NODE=
 BOOTNODES=$boot
@@ -462,7 +718,8 @@ PUBLIC_IP=$pubip
 STATS=$stats
 EOF
   say "joining chain $($LIB genesis "$NET/genesis.json" chainid)"
-  cmd_add --client "$client" --role follower ${bin:+--bin "$bin"}
+  if [ "$role" = masternode ]; then cmd_add --client "$client" --role archive ${bin:+--bin "$bin"}
+  else cmd_add --client "$client" --role "$role" ${bin:+--bin "$bin"}; fi
   if [ "$role" = masternode ]; then
     local d; d=$(node_dirs | tail -1); node_env "$d"
     sed -i.bak 's/^ROLE=.*/ROLE=masternode/' "$d/node.env" && rm -f "$d/node.env.bak"
@@ -480,8 +737,9 @@ cmd_status() {
   local specs=() d
   for d in $(node_dirs); do specs+=("$(node_env "$d"; echo "$NAME|$CLIENT|$ROLE|$(rpc_url "$RPC")")"); done
   [ ${#specs[@]} -gt 0 ] || die "no nodes"
-  echo "chain $CHAIN_ID ($NETWORK)   data: $NET"
+  echo "chain $CHAIN_ID ($(scheme_label "$SCHEME" | cut -d' ' -f1-2), $NETWORK)   data: $NET"
   $LIB status "${specs[@]}"
+  if [ "$SCHEME" = ecdsa ]; then df -Pm "$XPQ_HOME" | awk 'NR==2 {printf "disk free: %d MB\n", $4}'; return 0; fi
   local mn=0 reg=0
   for d in $(node_dirs); do
     ( node_env "$d"; [ "$ROLE" = masternode ] && [ -f "$d/staked" ] ) && mn=$((mn + 1))
@@ -524,7 +782,7 @@ usage_pq() {
 
 PQ accounts are controlled only by an ML-DSA-44 key: their address is
 keccak256("XDC-PQ-ADDRESS" || public key)[12:], and only a PQ transaction can move
-their funds. Needs XDPoS.pqTxBlock (./xpq up --pq-tx-block N).
+their funds. Needs XDPoS.pqTxBlock (./xpq up --chain-id ID --pq-tx-block N).
 USAGE
 }
 pq_py() { # python with dilithium-py + pycryptodome (venv in .xpq on first use)
@@ -589,8 +847,8 @@ usage_tools() { cat <<'EOF'
 ./xpq tools snoop start [node] | stop     rpc-snooper proxy in front of a node (default n1), logs every call
 ./xpq tools status
 
-spam funds its child wallets from the genesis owner key (networks/local/keys/n1.key) on the
-local network; pass --privkey on other networks. Scenarios: ./xpq tools spam --scenario help.
+spam funds its child wallets from the genesis owner key (.xpq/net/keys/n1.key) on a network
+made with ./xpq new or up; pass --privkey on joined networks. Scenarios: ./xpq tools spam --scenario help.
 spamoor cannot sign PQ transactions (type 0x50) yet: use ./xpq pq send for those.
 The snooper listens on 127.0.0.1:PORT_BASE+200 (41200) and logs to .xpq/tools/logs/snooper.log.
 See docs/ethpandaops-tools.md.
@@ -631,8 +889,8 @@ tools_spam() {
   tools_fetch spamoor "$SPAMOOR_VERSION"
   [ "$scenario" = help ] && { "$TOOLS/spamoor/spamoor" 2>&1 | sed -n '/Implemented scenarios/,$p'; return; }
   if [ -z "$key" ]; then
-    [ "$NETWORK" = local ] || die "--privkey HEX is required outside the local network (a funded ECDSA key)"
-    key=$(tr -d ' \r\n' < "$REPO/networks/local/keys/n1.key")
+    [ -f "$NET/keys/n1.key" ] || die "--privkey HEX is required on a joined network (a funded ECDSA key)"
+    key=$(tr -d ' \r\n' < "$NET/keys/n1.key")
   fi
   for d in $(node_dirs); do running "$d" && rpcs+=(-h "$(node_env "$d"; rpc_url "$RPC")"); done
   [ ${#rpcs[@]} -gt 0 ] || die "no running nodes"
@@ -689,15 +947,15 @@ cmd_tools() {
 
 cmd_help() {
   case ${1:-} in
-    up) usage_up ;; add) usage_add ;; join) usage_join ;; stake) usage_stake ;; pq) usage_pq ;; tools) usage_tools ;;
+    up) usage_up ;; add) usage_add ;; new) echo "./xpq new   guided setup: signatures, chain id, genesis masternodes, then add any client as masternode|full|archive|rpc" ;; join) usage_join ;; stake) usage_stake ;; pq) usage_pq ;; tools) usage_tools ;;
     build) echo "./xpq build <$(echo $CLIENTS | tr ' ' '|')> [--src DIR] [--repo URL]   (clones the patch's base commit, applies clients/<client>-pq.patch, builds into .xpq/bin)" ;;
-    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
   esac
 }
 
 cmd=${1:-help}; shift || true
 case $cmd in
-  build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|tools|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
+  new|build|up|down|add|join|stake|status|stop|start|restart|logs|reset|explorer|pq|tools|help|_autoregister) "cmd_${cmd//-/_}" "$@" ;;
   -h|--help) cmd_help ;;
   *) die "unknown command '$cmd' (./xpq help)" ;;
 esac

@@ -60,6 +60,148 @@ def cmd_genesis(path, field):
         die(f"unknown genesis field {field}")
 
 
+# ---- keys (secp256k1, stdlib only) ------------------------------------------
+_P = 2 ** 256 - 2 ** 32 - 977
+_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % _P == 0:
+        return None
+    if a == b:
+        m = 3 * a[0] * a[0] * pow(2 * a[1], -1, _P)
+    else:
+        m = (b[1] - a[1]) * pow(b[0] - a[0], -1, _P)
+    x = (m * m - a[0] - b[0]) % _P
+    return x, (m * (a[0] - x) - a[1]) % _P
+
+
+def _mul(k, pt=_G):
+    r = None
+    while k:
+        if k & 1:
+            r = _add(r, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return r
+
+
+def key_address(priv_hex):
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from keccak import keccak256
+    x, y = _mul(int(priv_hex, 16))
+    return "0x" + keccak256(x.to_bytes(32, "big") + y.to_bytes(32, "big"))[12:].hex()
+
+
+def cmd_keygen(path):
+    """New random ECDSA key: writes the hex private key (mode 600), prints the address."""
+    import os
+    while True:
+        k = int.from_bytes(os.urandom(32), "big")
+        if 0 < k < _N:
+            break
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(hex(k)[2:].rjust(64, "0") + "\n")
+    print(key_address(hex(k)))
+
+
+def cmd_keyaddr(path):
+    print(key_address(open(path).read().strip()))
+
+
+# ---- genesis generation ----------------------------------------------------
+# XDCValidator (0x88) storage as puppeth writes it, mapped slot by slot from
+# networks/template/genesis.json (cmd_mkgenesis reproduces that file exactly):
+#   1 validatorsState[cand] = {owner|isCandidate<<160, cap, voters[owner] = stake}
+#   2 voters[cand] = [owner]        6 ownerToCandidate[owner] = [cands]
+#   7 owners = [owner]              8 candidates = [cands]
+#   9 candidateCount  10 ownerCount  11..15 caps/limits (kept from the template)
+CAND_CAP = 50_000 * 10 ** 18      # validatorsState[cand].cap as puppeth sets it
+OWNER_STAKE = 10_000_000 * 10 ** 18
+
+
+def _w(n):
+    return "0x" + hex(n)[2:].rjust(64, "0")
+
+
+def _slot(n):
+    return n.to_bytes(32, "big")
+
+
+def _maploc(addr, slot):
+    from keccak import keccak256
+    return int.from_bytes(keccak256(bytes.fromhex(addr.rjust(64, "0")) + _slot(slot)), "big")
+
+
+def _arrloc(slot_int):
+    from keccak import keccak256
+    return int.from_bytes(keccak256(_slot(slot_int)), "big")
+
+
+def validator_storage(template_storage, owner, cands):
+    st = {k: v for k, v in template_storage.items() if int(k, 16) in range(11, 16)}
+    o = int(owner, 16)
+
+    def put(k, v):
+        st[_w(k)] = _w(v)
+
+    put(7, 1); put(8, len(cands)); put(9, len(cands)); put(10, 1)
+    put(_arrloc(7), o)
+    put(_maploc(owner, 6), len(cands))
+    own = _arrloc(_maploc(owner, 6))
+    for i, c in enumerate(cands):
+        put(_arrloc(8) + i, int(c, 16))
+        put(own + i, int(c, 16))
+        base = _maploc(c, 1)
+        put(base, (1 << 160) | o)
+        put(base + 1, CAND_CAP)
+        put(_maploc(owner, base + 2), OWNER_STAKE)
+        put(_maploc(c, 2), 1)
+        put(_arrloc(_maploc(c, 2)), o)
+    return st
+
+
+def cmd_mkgenesis(template, out, chain_id, owner, signers, scheme="mldsa", timestamp=""):
+    """Genesis for any chain id and any set of signers (sorted), owned by `owner`.
+    scheme ecdsa drops the PQ fork; the PQ schemes keep the template's fork ladder."""
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    g = json.load(open(template))
+    owner = norm(owner).lower()[2:]
+    cands = sorted(norm(s).lower()[2:] for s in signers.split(","))
+    if owner not in cands:
+        die("the owner must be one of the signers")
+    if not 1 <= len(cands) <= 18:
+        die("1..18 genesis masternodes (XDCValidator maxValidatorNumber is 18)")
+    old_e = g["extraData"][66:-130]
+    old = {old_e[i:i + 40] for i in range(0, len(old_e), 40)}
+    rich = next(v["balance"] for a, v in g["alloc"].items() if a.lower().removeprefix("0x") in old)
+    alloc = {a: v for a, v in g["alloc"].items() if a.lower().removeprefix("0x") not in old}
+    for c in cands:
+        alloc[c] = {"balance": rich}
+    v = alloc["0000000000000000000000000000000000000088"]
+    v["storage"] = validator_storage(v["storage"], owner, cands)
+    v["balance"] = hex(CAND_CAP * len(cands))
+    g["alloc"] = alloc
+    g["extraData"] = "0x" + "00" * 32 + "".join(cands) + "00" * 65
+    g["config"]["chainId"] = int(chain_id)
+    g["config"]["XDPoS"]["foudationWalletAddr"] = "0x" + owner
+    if scheme == "ecdsa":
+        g["config"]["XDPoS"].pop("pqConsensusBlock", None)
+        g["config"]["XDPoS"].pop("pqTxBlock", None)
+    g["timestamp"] = timestamp or hex(int(time.time()))
+    json.dump(g, open(out, "w"), indent=1)
+    print(f"genesis: chain {chain_id}, {len(cands)} masternodes, owner 0x{owner}, scheme {scheme}")
+
+
 def cmd_wait_rpc(url, secs):
     end = time.time() + float(secs)
     while time.time() < end:
@@ -82,13 +224,16 @@ def cmd_status(*nodes):
             peers = int(rpc(url, "net_peerCount", timeout=3), 16)
             qc = (len(b["extraData"]) - 2) // 2
             ref.setdefault(h, b["hash"])
-            rows.append((name, client, role, str(h), str(peers), b["hash"][:10], "ML-DSA" if qc > 2000 else ("ECDSA" if qc > 97 else "V1"), url))
+            rows.append((name, client, role, str(h), str(peers), b["hash"][:10], "PQ" if qc > 2000 else ("ECDSA" if qc > 97 else "V1"), url))
         except Exception:
             rows.append((name, client, role, "down", "-", "-", "-", url))
     fmt = "{:<8} {:<7} {:<11} {:>8} {:>5}  {:<10} {:<6}  {}"
     print(fmt.format("node", "client", "role", "height", "peers", "head", "QC", "rpc"))
     for r in rows:
         print(fmt.format(*r))
+    import os
+    if os.environ.get("XPQ_SCHEME") == "ecdsa":
+        return
     try:
         reg = (len(rpc(rows[0][7], "eth_getCode", [REGISTRY, "latest"], timeout=3)) - 2) // 2
         mn = rpc(rows[0][7], "XDPoS_getMasternodesByNumber", ["latest"], timeout=3)
@@ -153,9 +298,15 @@ def cmd_wait_registry(url, min_height="1810"):
         time.sleep(5)
 
 
+def reg_gas():
+    # an SLH-DSA proof of possession costs ~5.5M gas to verify
+    import os
+    return 8_000_000 if os.environ.get("XPQ_SCHEME") == "slhdsa" else 4_000_000
+
+
 def cmd_register(url, regdata, frm=""):
     """Register a PQ key. The sender must be the candidate itself or its owner."""
-    send(url, funder(url, frm), "PQ key register", REGISTRY, regdata, gas=4_000_000)
+    send(url, funder(url, frm), "PQ key register", REGISTRY, regdata, gas=reg_gas())
 
 
 def cmd_stake(url, candidate, regdata, frm=""):
@@ -178,7 +329,8 @@ def cmd_stake(url, candidate, regdata, frm=""):
         data = "0xf5c95125" + hex(32)[2:].rjust(64, "0") + hex(len(kyc))[2:].rjust(64, "0") + kyc.hex().ljust(64, "0")
         send(url, owner, "uploadKYC", VALIDATOR, data)
         send(url, owner, "propose", VALIDATOR, "0x01267951" + cand[2:].rjust(64, "0"), value=cap)
-    send(url, owner, "PQ key register", REGISTRY, regdata, gas=4_000_000)
+    if regdata and regdata != "-":  # "-" = ECDSA network, no PQ key to register
+        send(url, owner, "PQ key register", REGISTRY, regdata, gas=reg_gas())
 
 
 def cmd_fund(url, frm, to, wei_hex):

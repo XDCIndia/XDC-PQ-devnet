@@ -1,8 +1,8 @@
 # XDC-PQ-devnet
 
-Post-quantum (ML-DSA) consensus for XDPoS 2.0: run a PQ devnet on your machine in one command,
-add any XDC client to it as a follower or masternode, join networks run by others, and browse it
-in a block explorer.
+Post-quantum consensus for XDPoS 2.0: set up your own PQ devnet from a menu (pick the signature
+scheme, your chain id and the genesis masternodes), add any XDC client to it as a masternode,
+full, archive or RPC node, join networks run by others, and browse it in a block explorer.
 
 ## Quick start
 
@@ -12,7 +12,8 @@ curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install
 
 This downloads the repo to `~/xdc-pq-devnet`, fetches Go if needed, builds the PQ XDC client from
 the public [XinFinOrg/XDPoSChain](https://github.com/XinFinOrg/XDPoSChain) source plus
-`clients/xdposchain-pq.patch`, and starts a 5-masternode network (chain 20250, 1 s blocks).
+`clients/xdposchain-pq.patch`, and opens the guided setup (`./xpq new`). Every network gets your
+own chain id and freshly generated keys (1 s blocks).
 Needs git, curl and python3 on Linux or macOS.
 
 **Windows** (PowerShell; runs everything inside WSL and installs git/curl/python3 there if needed):
@@ -37,11 +38,12 @@ source, which also needs npm and a few GB of disk.
 ```bash
 cd ~/xdc-pq-devnet
 
-./xpq up [--masternodes 3..5] [--explorer]          # start a fresh local PQ network
-./xpq status                                        # height, peers, head, QC type (V1 / ECDSA / ML-DSA) per node
-./xpq add --client geth   --role follower           # add a node of any client...
+./xpq new                                            # guided setup (arrow keys + Enter), see below
+./xpq up --chain-id 7777 [--masternodes 4] [--scheme mldsa] [--explorer]   # the same without menus
+./xpq status                                        # height, peers, head, QC type (V1 / ECDSA / PQ) per node
+./xpq add --client geth   --role full               # add a node of any client, any role...
 ./xpq add --client oldxdc --role masternode         # ...a masternode is staked + its PQ key registered for you
-./xpq add --client erigon --role follower --count 2
+./xpq add --client erigon --role archive --count 2
 ./xpq join --network 20200 --client xdc             # join a network that runs elsewhere
 ./xpq join --genesis g.json --bootnodes enode://...@host:port --client geth --role masternode
 ./xpq stake <node> --rpc URL --from ADDR            # fund a joined masternode from an unlocked account
@@ -50,7 +52,7 @@ cd ~/xdc-pq-devnet
 ./xpq down                                          # stop everything, keep data (./xpq start resumes)
 ./xpq reset                                         # delete the network
 ./xpq build <xdc|oldxdc|geth|erigon>                # build a client from its patch
-./xpq up --pq-tx-block 1                            # also turn on post-quantum accounts (see below)
+./xpq up --chain-id 7777 --pq-tx-block 1            # also turn on post-quantum accounts (see below)
 ./xpq pq new alice; ./xpq pq fund alice 100         # PQ account, funded from an ECDSA account
 ./xpq pq send alice --to 0x… --value 1              # PQ transaction (ML-DSA-44, type 0x50)
 ./xpq pq verify                                     # PQ verify precompile, valid and tampered input
@@ -59,12 +61,43 @@ cd ~/xdc-pq-devnet
 ./xpq help <command>                                # flags of a command
 ```
 
+### Guided setup (`./xpq new`)
+
+```
+1/5  Consensus signatures      ML-DSA-44 | FN-DSA-512 | SLH-DSA-128s | ECDSA only
+2/5  Chain ID                  your own network id
+3/5  Genesis masternodes       default 4 (tolerates one node down), max 18
+4/5  Client for them           xdc | oldxdc | geth
+5/5  Add more nodes?           client (xdc, oldxdc, geth, erigon) + role + count, as often as you like
+     Block explorer?           then a summary and Launch
+```
+
+Run it again on a running network to add nodes. The plan is saved as `.xpq/last-plan.sh`, the same
+network as plain `xpq up` / `xpq add` commands. Without a terminal the menus become numbered prompts.
+
+| Role | What it runs |
+|---|---|
+| `masternode` | new account (+ PQ key); n1 stakes it and registers the key in the background, it joins the committee at a coming epoch switch |
+| `full` | verifies every block, prunes old state |
+| `archive` | keeps all state (the old `follower`, still accepted) |
+| `rpc` | archive with JSON-RPC and WebSocket on 0.0.0.0 (WS port 41700+k); devnets only |
+
+| Scheme | `--scheme` | Clients |
+|---|---|---|
+| ML-DSA-44 (FIPS 204) | `mldsa` (default) | all |
+| FN-DSA-512 (Falcon) | `fndsa` | xdc built with `-tags fndsa`, as `.xpq/bin/xdc-fndsa` or `XPQ_XDC_FNDSA_BIN` |
+| SLH-DSA-128s (FIPS 205) | `slhdsa` | xdc built with `-tags slhdsa` (`xdc-slhdsa`); signing takes ~0.6 s native, too slow under emulation |
+| ECDSA only | `ecdsa` | all; no PQ fork, no key registry |
+
+The FN-DSA and SLH-DSA builds are not in `clients/xdposchain-pq.patch` yet, so the menu shows them
+greyed out until such a binary is present.
+
 | Client | `--client` | Roles | Built from |
 |---|---|---|---|
-| XDPoSChain (PQ) | `xdc` | masternode, follower | public: XinFinOrg/XDPoSChain + patch, `./xpq build xdc` |
-| legacy XDC 2.x (PQ) | `oldxdc` | masternode, follower | XDCIndia/OLDXDC (private) + patch |
-| XDC geth (PQ) | `geth` | masternode, follower | XDCIndia/go-ethereum (private) + patch |
-| XDC erigon (PQ) | `erigon` | follower | XDCIndia/erigon-xdc (private) + patch |
+| XDPoSChain (PQ) | `xdc` | masternode, full, archive, rpc | public: XinFinOrg/XDPoSChain + patch, `./xpq build xdc` |
+| legacy XDC 2.x (PQ) | `oldxdc` | masternode, full, archive, rpc | XDCIndia/OLDXDC (private) + patch |
+| XDC geth (PQ) | `geth` | masternode, full, archive, rpc | XDCIndia/go-ethereum (private) + patch |
+| XDC erigon (PQ) | `erigon` | full, archive, rpc | XDCIndia/erigon-xdc (private) + patch |
 
 For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ_GETH_BIN`
 (`XPQ_OLDXDC_BIN`, `XPQ_ERIGON_BIN`, `XPQ_XDC_BIN`).
@@ -73,17 +106,19 @@ For a client you cannot build, pass a binary: `--bin /path/to/geth`, or set `XPQ
 
 | Block | Event |
 |---|---|
-| 0 | 5 genesis masternodes (devnet-only keys in `networks/local/keys`, public on purpose) |
+| 0 | N genesis masternodes with fresh keys (`.xpq/net/keys`, never committed); n1 owns them and funds later stakes |
 | 1350 | PQ key registry contract injected at `0x…5051` |
 | ~1810 | `xpq` registers every masternode's ML-DSA key (automatic) |
 | 2700 | XDPoS V2 (HotStuff-style QCs, ECDSA) |
 | 3150 | PQ fork: from the next epoch every vote, timeout, QC and TC is ML-DSA-44 (QCs ≈ n × 2,420 B + signer bitmap) |
-| optional `XDPoS.pqTxBlock` | PQ accounts: PQ transactions (type 0x50) and verify precompiles (`xpq up --pq-tx-block N`) |
+| optional `XDPoS.pqTxBlock` | PQ accounts: PQ transactions (type 0x50) and verify precompiles (`xpq up --chain-id ID --pq-tx-block N`) |
 | optional `XDPoS.pqQCPruneBlock` | QC signature pruning: from here headers carry `SigRoot` and the block hash leaves out QC signatures (see below) |
 
 A masternode added with `xpq add --role masternode` is proposed with the minimum stake by the
 genesis owner (n1), registers its PQ key, restarts sealing, and enters the committee at a coming
-epoch switch. Before ~block 1810 the command waits for the registry.
+epoch switch. Before ~block 1810 staking waits for the registry (in the background; log
+`.xpq/net/nodes/<node>/stake.log`; `--wait` stakes in the foreground). On an ECDSA network it stakes
+right away and no PQ key is registered.
 
 ### Post-quantum accounts (transactions and precompiles)
 
@@ -142,7 +177,7 @@ block two epochs before the fork. Full design: [docs/pq-consensus-design.md](doc
 | Path | What |
 |---|---|
 | `install.sh`, `xpq`, `lib/` | Installer and the devnet tool |
-| `networks/local/` | Quickstart network: genesis (chain 20250) + devnet-only keys |
+| `networks/template/` | Fork ladder for new networks; `xpq` writes the chain id, signers and validator contract storage |
 | `networks/<id>/network.json` | Networks you can `xpq join` |
 | `explorer/` | dora explorer for XDPoS via [XDCIndia/dora](https://github.com/XDCIndia/dora) (`xpq explorer`) |
 | `docs/ethpandaops-tools.md` | Which ethPandaOps tools work on XDPoS, `xpq tools`, first load-test numbers |
@@ -159,7 +194,7 @@ Each patch starts with its base commit; `xpq build` applies it for you.
 
 - Genesis masternodes start unpeered until staking is enabled, then mesh (XDC enables staking only when not syncing).
 - oldxdc gets `--miner-gaslimit 42000000` (its 50M default makes every one of its turns fail).
-- erigon runs with `--snap.stop` (recsplit collision loop on XDC transaction segments) and as follower only.
+- erigon runs with `--snap.stop` (recsplit collision loop on XDC transaction segments) and cannot be a masternode.
 - Restart nodes one at a time; a whole-committee cold restart can halt a geth-majority network.
 - `xpq` refuses to start below 3 GB free disk (`XPQ_MIN_FREE_MB`): a full disk halts the chain.
 - Ports: node k uses P2P 41000+k and RPC 41100+k (`XPQ_PORT_BASE`). Data lives in `.xpq/` (`XPQ_HOME`).

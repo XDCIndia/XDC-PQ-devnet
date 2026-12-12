@@ -2,11 +2,12 @@
 # One-line installer for the XDC post-quantum devnet tool (xpq).
 #
 #   curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash -s -- --up --explorer
+#   curl -fsSL https://raw.githubusercontent.com/XDCIndia/XDC-PQ-devnet/main/install.sh | bash -s -- --up
+#   curl -fsSL .../install.sh | bash -s -- --up --chain-id 7777 --masternodes 4 --explorer
 #
 # Downloads the repo to ~/xdc-pq-devnet (XPQ_DIR overrides), fetches Go if it is
-# missing or too old, builds the PQ XDC client, and with --up starts a local
-# 5-masternode PQ network. Needs git, curl and python3. Linux and macOS;
+# missing or too old, builds the PQ XDC client, and with --up opens the guided
+# setup (./xpq new), or with --chain-id starts the network directly. Needs git, curl and python3. Linux and macOS;
 # on Windows use install.ps1 (PowerShell) or run this inside WSL.
 set -euo pipefail
 
@@ -18,7 +19,8 @@ UP=0; UP_ARGS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --up) UP=1; shift ;;
-    --explorer|--masternodes) UP_ARGS+=("$1"); [ "$1" = --masternodes ] && { UP_ARGS+=("$2"); shift; }; shift ;;
+    --explorer) UP_ARGS+=("$1"); shift ;;
+    --masternodes|--chain-id|--scheme) UP_ARGS+=("$1" "$2"); shift 2 ;;
     --dir) DIR=$2; shift 2 ;;
     *) echo "install.sh: unknown option $1" >&2; exit 1 ;;
   esac
@@ -69,18 +71,22 @@ if [ -x .xpq/bin/xdc ]; then say "PQ XDC client already built (.xpq/bin/xdc)"
 else say "Building the PQ XDC client (1-3 minutes)"; ./xpq build xdc; fi
 
 if [ "$UP" = 1 ]; then
-  say "Starting a local PQ network"
-  ./xpq up ${UP_ARGS[@]+"${UP_ARGS[@]}"}
+  case " ${UP_ARGS[*]-} " in
+    *" --chain-id "*) say "Starting the PQ network"; ./xpq up ${UP_ARGS[@]+"${UP_ARGS[@]}"} ;;
+    *) if { : < /dev/tty; } 2>/dev/null; then say "Guided setup"; ./xpq new < /dev/tty
+       else die "--up without a terminal needs --chain-id ID"; fi ;;
+  esac
 fi
 
 cat <<EOF
 
 Installed in $DIR. Next:
   cd $DIR
-  ./xpq up                                     # start a local 5-masternode PQ network
+  ./xpq new                                    # guided setup: signatures, chain id, nodes (arrow keys)
+  ./xpq up --chain-id 7777 --masternodes 4     # or the same without menus
   ./xpq explorer start                         # block explorer at http://127.0.0.1:8090
   ./xpq status                                 # heights, peers, QC type per node
-  ./xpq add --client xdc --role masternode     # grow it (clients: xdc, oldxdc, geth, erigon)
+  ./xpq add --client geth --role archive       # grow it: xdc|oldxdc|geth|erigon as masternode|full|archive|rpc
   ./xpq down                                   # stop everything (./xpq start resumes)
   ./xpq help                                   # all commands
 EOF

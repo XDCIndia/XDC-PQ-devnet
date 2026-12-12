@@ -8,8 +8,6 @@ n[0-9]*/
 bin/
 .xpq/
 explorer/run/
-# devnet-only keys of networks/local are public on purpose
-!networks/local/keys/*.key
 __pycache__/
 
 # local files that must never be committed
